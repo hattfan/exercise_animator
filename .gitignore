@@ -2,3 +2,6 @@
 *.blend
 *.blend1
 *.blend2
+
+# Generated exercise scene
+floorball_exercise.json
