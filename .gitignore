@@ -3,5 +3,6 @@
 *.blend1
 *.blend2
 
-# Generated exercise scene
+# Large scene assets
+FloorballScene.fbx
 floorball_exercise.json
