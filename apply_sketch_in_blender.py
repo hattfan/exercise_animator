@@ -6,6 +6,7 @@ this script in Blender's Text Editor, and choose Run Script.
 
 import json
 import math
+import sys
 from pathlib import Path
 
 import bpy
@@ -14,10 +15,39 @@ from mathutils import Euler, Vector
 
 MOVE_NLA_TRACKS = {
     "RUN": (("Running", None),),
+    "BACKRUN": (("Running", None),),
     "DRIBBLE": (("Running", None),),
-    "PASS": (("BackhandPass", None),),
-    "SHOT": (("ShootingRun", "Shooting"), ("PassingRun", "Shooting")),
+    "PASS": (("PassingStill", None),),
+    "SHOT": (("ShootingStill", None),),
 }
+TIMELINE_SCALE_VERSION = 3
+MOVEMENT_TIME_MULTIPLIER = 1.5
+PASS_STILL_ANTICIPATION_FRAMES = 12
+RUN_ACTION_ANTICIPATION_FRAMES = 13
+IDLE_WITH_BALL_TRACK = "IdleWithBall"
+IDLE_WITH_BALL_DURATION_FRAMES = 12
+
+
+def upgrade_exercise_timeline(exercise):
+    source_version = int(exercise.get("version", 1))
+    if source_version >= TIMELINE_SCALE_VERSION:
+        return
+
+    scale = MOVEMENT_TIME_MULTIPLIER if source_version < 2 else MOVEMENT_TIME_MULTIPLIER / 2
+
+    def scale_frame(frame):
+        return 1 + round((int(frame) - 1) * scale)
+
+    for player in exercise.get("players", []):
+        for keyframe in player.get("keyframes", []):
+            keyframe["frame"] = scale_frame(keyframe["frame"])
+    for ball in exercise.get("balls", []):
+        if "start_frame" in ball:
+            ball["start_frame"] = scale_frame(ball["start_frame"])
+    for move in exercise.get("movements", []):
+        move["start_frame"] = scale_frame(move["start_frame"])
+        move["end_frame"] = scale_frame(move["end_frame"])
+    exercise["version"] = TIMELINE_SCALE_VERSION
 
 
 def find_exercise_file():
@@ -57,6 +87,30 @@ def queued_player_objects(team):
         return int(suffix) if suffix else 0
 
     return sorted(objects, key=sort_key)
+
+
+def unhide_collection(collection):
+    collection.hide_viewport = False
+    collection.hide_render = False
+    pending = [bpy.context.view_layer.layer_collection]
+    while pending:
+        layer_collection = pending.pop()
+        if layer_collection.collection == collection:
+            layer_collection.exclude = False
+            layer_collection.hide_viewport = False
+        pending.extend(layer_collection.children)
+
+
+def unhide_object_tree(obj):
+    pending = [obj]
+    while pending:
+        current = pending.pop()
+        current.hide_set(False)
+        current.hide_viewport = False
+        current.hide_render = False
+        for collection in current.users_collection:
+            unhide_collection(collection)
+        pending.extend(current.children)
 
 
 def remap_copied_object_references(copies):
@@ -170,6 +224,17 @@ def duplicate_queue_member(template, queue_id):
     return copies[template]
 
 
+def duplicate_ball(template, player_id):
+    duplicate = template.copy()
+    duplicate.data = template.data
+    duplicate.name = "SketchBall." + player_id
+    duplicate["sketch_generated_ball"] = player_id
+    duplicate.animation_data_clear()
+    template.users_collection[0].objects.link(duplicate)
+    duplicate.matrix_world = template.matrix_world.copy()
+    return duplicate
+
+
 def world_position(point, width, height):
     return Vector(((point[0] - 0.5) * width, (point[1] - 0.5) * height, 0.0))
 
@@ -190,8 +255,174 @@ def interpolate_path(points, factor):
     return points[-1]
 
 
-def path_heading(points, factor, previous_heading):
-    step = 1.0 / max(2, len(points) - 1)
+def path_fractions(points):
+    lengths = [(points[index + 1] - points[index]).length for index in range(len(points) - 1)]
+    total = sum(lengths)
+    if total <= 0:
+        return [index / max(1, len(points) - 1) for index in range(len(points))]
+
+    fractions = [0.0]
+    distance = 0.0
+    for length in lengths:
+        distance += length
+        fractions.append(distance / total)
+    return fractions
+
+
+def ball_travel_end(start, end):
+    return start + max(1, round((end - start) / 2))
+
+
+def goal_shot_trajectory(origin, target, goal, ball_radius, ground_height):
+    corners = [goal.matrix_world @ Vector(corner) for corner in goal.bound_box]
+    minimum = [min(point[axis] for point in corners) for axis in (0, 1)]
+    maximum = [max(point[axis] for point in corners) for axis in (0, 1)]
+    depth_axis = min((0, 1), key=lambda axis: maximum[axis] - minimum[axis])
+    width_axis = 1 - depth_axis
+    direction = target[depth_axis] - origin[depth_axis]
+    if abs(direction) < 1e-8:
+        direction = goal.matrix_world.translation[depth_axis] - origin[depth_axis]
+    if abs(direction) < 1e-8:
+        return [origin, target]
+
+    toward_back = 1 if direction < 0 else -1
+    back_plane = minimum[depth_axis] if toward_back == 1 else maximum[depth_axis]
+    width_min = minimum[width_axis] + ball_radius
+    width_max = maximum[width_axis] - ball_radius
+    corner_width = min(
+        (width_min, width_max),
+        key=lambda value: abs(value - target[width_axis]),
+    )
+    top_height = max(point.z for point in corners) - ball_radius
+    corner = origin.copy()
+    corner[depth_axis] = back_plane + toward_back * ball_radius
+    corner[width_axis] = corner_width
+    corner.z = top_height
+    drop = corner.copy()
+    drop.z = ground_height
+    return [origin, corner, drop]
+
+
+def object_matrix_at_frame(obj, frame):
+    scene = bpy.context.scene
+    previous_frame = scene.frame_current
+    try:
+        scene.frame_set(frame)
+        depsgraph = bpy.context.evaluated_depsgraph_get()
+        return obj.evaluated_get(depsgraph).matrix_world.copy()
+    finally:
+        scene.frame_set(previous_frame)
+
+
+def object_position_at_frame(obj, frame):
+    return object_matrix_at_frame(obj, frame).translation
+
+
+def ensure_camera(scene, mode, width, height):
+    if mode == "top":
+        camera_data = bpy.data.cameras.get("Sketch Top Camera")
+        if camera_data is None:
+            camera_data = bpy.data.cameras.new("Sketch Top Camera")
+        camera = bpy.data.objects.get("Sketch Top Camera")
+        if camera is None:
+            camera = bpy.data.objects.new("Sketch Top Camera", camera_data)
+            scene.collection.objects.link(camera)
+        camera.data = camera_data
+        camera.location = (0.0, 0.0, max(width, height) * 1.5)
+        camera.rotation_euler = (0.0, 0.0, 0.0)
+        camera.data.type = "ORTHO"
+        aspect = scene.render.resolution_x / max(1, scene.render.resolution_y)
+        camera.data.ortho_scale = max(width, height * aspect) * 1.08
+        camera.data.clip_end = max(100.0, max(width, height) * 4)
+        scene.camera = camera
+    elif scene.camera is None:
+        camera_data = bpy.data.cameras.new("Sketch Perspective Camera")
+        camera = bpy.data.objects.new("Sketch Perspective Camera", camera_data)
+        scene.collection.objects.link(camera)
+        camera.location = (width * 0.65, -height * 0.8, max(width, height) * 0.8)
+        target = Vector((0.0, 0.0, 0.0))
+        camera.rotation_euler = (target - camera.location).to_track_quat("-Z", "Y").to_euler()
+        camera.data.lens = 50
+        camera.data.clip_end = max(500.0, max(width, height) * 10)
+        scene.camera = camera
+    return scene.camera
+
+
+def render_video_cameras(scene, output_directory):
+    scene.render.use_sequencer = False
+    scene.render.image_settings.media_type = "VIDEO"
+    scene.render.image_settings.file_format = "FFMPEG"
+    scene.render.ffmpeg.format = "MPEG4"
+    scene.render.ffmpeg.codec = "H264"
+    scene.render.ffmpeg.audio_codec = "AAC"
+    scene.render.ffmpeg.audio_mixrate = 48000
+    for camera_name, output_name in (
+        ("OverviewCamera", "overview"),
+        ("ActionCamera", "action"),
+    ):
+        camera = bpy.data.objects.get(camera_name)
+        if camera is None or camera.type != "CAMERA":
+            raise ValueError(f"Could not find the {camera_name} camera in the Blender template.")
+        scene.camera = camera
+        scene.frame_set(scene.frame_start)
+        scene.render.filepath = str(output_directory / f"{output_name}.mp4")
+        bpy.ops.render.render(animation=True, scene=scene.name)
+
+
+def player_holder_object(player_obj, player_id):
+    candidate_names = []
+    if player_obj.name.startswith("APlayer"):
+        candidate_names.append(player_obj.name.replace("APlayer", "Holder", 1))
+    if player_obj.name == "Coach":
+        candidate_names.append("Holder")
+    if player_obj.get("sketch_coach_id"):
+        candidate_names.append(f"SketchCoachPart.{player_id}.Holder")
+    for name in candidate_names:
+        holder = bpy.data.objects.get(name)
+        if holder is not None:
+            return holder
+
+    pending = list(player_obj.children)
+    while pending:
+        child = pending.pop()
+        if child.name.rsplit(".", 1)[-1].lower().startswith("holder"):
+            return child
+        pending.extend(child.children)
+    raise ValueError(f"Could not find a Holder object for {player_id}.")
+
+
+def pass_holder_path(move, start, end, assigned):
+    passer_holder = player_holder_object(assigned[move["player"]], move["player"])
+    receiver_holder = player_holder_object(
+        assigned[move["receiver"]], move["receiver"]
+    )
+    destination = object_position_at_frame(receiver_holder, end)
+    return [
+        object_position_at_frame(passer_holder, start),
+        destination,
+    ]
+
+
+def shot_start_position(move, ball_moves, width, height, assigned):
+    player_obj = assigned[move["player"]]
+    holder = player_holder_object(player_obj, move["player"])
+    return object_position_at_frame(holder, int(move["start_frame"]))
+
+
+def closest_path_approach(points, obj, start_frame, end_frame):
+    nearest = None
+    for frame in range(start_frame, end_frame + 1):
+        fraction = (frame - start_frame) / max(1, end_frame - start_frame)
+        position = interpolate_path(points, fraction)
+        matrix = object_matrix_at_frame(obj, frame)
+        distance = (position.xy - matrix.translation.xy).length
+        if nearest is None or distance < nearest[0]:
+            nearest = (distance, frame, position, matrix)
+    return nearest
+
+
+def path_heading(points, factor, previous_heading, heading_window=0.1, reverse=False):
+    step = max(1.0 / max(2, len(points) - 1), heading_window)
     before = interpolate_path(points, max(0.0, factor - step * 0.5))
     after = interpolate_path(points, min(1.0, factor + step * 0.5))
     direction = after - before
@@ -200,6 +431,8 @@ def path_heading(points, factor, previous_heading):
 
     # The rig faces local +Z; its 90-degree X rotation makes Euler Z the heading plus 90 degrees.
     heading = math.atan2(direction.y, direction.x) + math.pi / 2
+    if reverse:
+        heading += math.pi
     while heading - previous_heading > math.pi:
         heading -= math.tau
     while heading - previous_heading < -math.pi:
@@ -223,12 +456,42 @@ def find_nla_strip(obj, track_name, strip_name=None):
     return track, strip
 
 
-def find_move_nla_strip(obj, move_type):
+def find_move_nla_strip(obj, move_type, running=False):
+    if move_type == "PASS":
+        return find_nla_strip(obj, "PassingRun" if running else "PassingStill")
+    if move_type == "SHOT":
+        return find_nla_strip(obj, "ShootingRun" if running else "ShootingStill")
     for track_name, strip_name in MOVE_NLA_TRACKS.get(move_type, ()):
         track, strip = find_nla_strip(obj, track_name, strip_name)
         if strip:
             return track, strip
     return None, None
+
+
+def active_locomotion_move(move, player_moves, frame=None):
+    frame = int(move["start_frame"]) if frame is None else int(frame)
+    locomotion_moves = [
+        candidate for candidate in player_moves
+        if candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+    ]
+    active = max(
+        (
+            candidate for candidate in locomotion_moves
+            if int(candidate["start_frame"]) <= frame < int(candidate["end_frame"])
+        ),
+        key=lambda candidate: (candidate["start_frame"], candidate["order"]),
+        default=None,
+    )
+    if active or move["type"] not in ("PASS", "SHOT"):
+        return active
+    return max(
+        (
+            candidate for candidate in locomotion_moves
+            if 0 <= frame - int(candidate["end_frame"]) <= 6
+        ),
+        key=lambda candidate: (candidate["end_frame"], candidate["order"]),
+        default=None,
+    )
 
 
 def remove_generated_tracks(obj):
@@ -256,22 +519,59 @@ def add_nla_action(obj, action, track_name, strip_name, start, end, scale_to_ran
     return strip
 
 
-def add_template_nla_strip(obj, source_strip, track_name, strip_name, start, end):
+def add_template_nla_strip(
+    obj,
+    source_strip,
+    track_name,
+    strip_name,
+    start,
+    end,
+    speed_multiplier=1.0,
+):
     obj.animation_data_create()
     track = obj.animation_data.nla_tracks.new()
     track.name = track_name
     strip = track.strips.new(strip_name, start, source_strip.action)
     strip.action_frame_start = source_strip.action_frame_start
     strip.action_frame_end = source_strip.action_frame_end
-    strip.scale = source_strip.scale
+    speed_multiplier = max(0.01, float(speed_multiplier))
+    strip.scale = source_strip.scale / speed_multiplier
     cycle_length = (
         (source_strip.action_frame_end - source_strip.action_frame_start)
-        * source_strip.scale
+        * strip.scale
     )
-    strip.repeat = max(0.01, (end - start) / max(0.01, cycle_length))
+    duration = max(0.01, end - start)
+    blend_frames = min(8.0, duration / 2)
+    strip.blend_in = blend_frames
+    strip.blend_out = blend_frames
+    if speed_multiplier > 1.0:
+        strip.repeat = duration / max(0.01, cycle_length)
+    elif duration < cycle_length:
+        strip.scale = source_strip.scale * duration / cycle_length
+        strip.repeat = 1.0
+    else:
+        strip.repeat = duration / max(0.01, cycle_length)
     strip.blend_type = source_strip.blend_type
     strip.extrapolation = "NOTHING"
     return strip
+
+
+def action_fcurves(action, animation_data):
+    if hasattr(action, "fcurves"):
+        return action.fcurves
+
+    action_slot = getattr(animation_data, "action_slot", None)
+    if action_slot is None:
+        return ()
+
+    curves = []
+    for layer in action.layers:
+        for strip in layer.strips:
+            if strip.type == "KEYFRAME":
+                channelbag = strip.channelbag(action_slot)
+                if channelbag is not None:
+                    curves.extend(channelbag.fcurves)
+    return curves
 
 
 def make_motion_action(obj, player, moves, width, height, frame_end):
@@ -298,12 +598,39 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
         points = [world_position(point, width, height) for point in move["points"]]
         start = int(move["start_frame"])
         end = max(start + 1, int(move["end_frame"]))
+        heading_window = min(0.25, 4.0 / (end - start))
+        move_start_heading = heading
+        initial_path_heading = path_heading(
+            points,
+            0.0,
+            move_start_heading,
+            heading_window,
+            reverse=move["type"] == "BACKRUN",
+        )
+        heading_offset = move_start_heading - initial_path_heading
+        while heading_offset > math.pi:
+            heading_offset -= math.tau
+        while heading_offset < -math.pi:
+            heading_offset += math.tau
+        heading_transition_frames = min(6.0, float(end - start))
         steps = max(2, len(points))
         for index in range(steps):
             fraction = index / (steps - 1)
             frame = start + fraction * (end - start)
             obj.location = interpolate_path(points, fraction)
-            heading = path_heading(points, fraction, heading)
+            path_heading_at_frame = path_heading(
+                points,
+                fraction,
+                heading,
+                heading_window,
+                reverse=move["type"] == "BACKRUN",
+            )
+            transition = min(
+                1.0,
+                max(0.0, (frame - start) / heading_transition_frames),
+            )
+            transition = transition * transition * (3.0 - 2.0 * transition)
+            heading = path_heading_at_frame + heading_offset * (1.0 - transition)
             obj.rotation_euler.z = heading
             obj.keyframe_insert(data_path="location", frame=frame, group="Path")
             obj.keyframe_insert(data_path="rotation_euler", index=2, frame=frame, group="Facing")
@@ -315,7 +642,15 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
     for move in moves:
         if move["type"] not in ("PASS", "SHOT"):
             points = [world_position(point, width, height) for point in move["points"]]
-            move_heading = path_heading(points, 1.0, heading)
+            move_duration = max(1, int(move["end_frame"]) - int(move["start_frame"]))
+            heading_window = min(0.25, 4.0 / move_duration)
+            move_heading = path_heading(
+                points,
+                1.0,
+                heading,
+                heading_window,
+                reverse=move["type"] == "BACKRUN",
+            )
             final_events.append((
                 move["end_frame"],
                 1,
@@ -330,70 +665,245 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
         obj.keyframe_insert(data_path="location", frame=frame_end + 1, group="Path")
         obj.keyframe_insert(data_path="rotation_euler", index=2, frame=frame_end + 1, group="Facing")
 
-    for curve in action.fcurves:
+    for curve in action_fcurves(action, obj.animation_data):
         for key in curve.keyframe_points:
             key.interpolation = "LINEAR"
     obj.animation_data.action = None
     return action
 
 
-def make_ball_action(ball, moves, width, height, frame_end, assigned):
-    ball_moves = [move for move in moves if move["type"] in ("PASS", "DRIBBLE", "SHOT")]
+def infer_ball_assignments(moves):
+    balls = []
+    owners = {}
+    pending_transfers = []
+    transfer_index = 0
+    for move in sorted(moves, key=lambda item: (item["start_frame"], item["order"])):
+        start = int(move["start_frame"])
+        pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
+        while pending_transfers and pending_transfers[0][0] <= start:
+            frame, order, ball_id, receiver = pending_transfers.pop(0)
+            owners[ball_id] = (receiver, frame, order)
+        if move["type"] not in ("PASS", "DRIBBLE", "SHOT"):
+            continue
+        candidates = [
+            (acquired, index, ball_id)
+            for index, (ball_id, (player, acquired, _)) in enumerate(owners.items())
+            if player == move["player"] and acquired <= start
+        ]
+        if not candidates:
+            incoming_index = next(
+                (
+                    index for index, transfer in enumerate(pending_transfers)
+                    if transfer[3] == move["player"]
+                ),
+                None,
+            )
+            if incoming_index is not None:
+                frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                owners[ball_id] = (receiver, start, order)
+                candidates = [(start, order, ball_id)]
+        if candidates:
+            ball_id = max(candidates)[2]
+        else:
+            ball_id = f"Ball{len(balls) + 1}"
+            balls.append({
+                "id": ball_id,
+                "player": move["player"],
+                "start_frame": start,
+            })
+            owners[ball_id] = (move["player"], start, len(owners))
+        if move["type"] == "PASS" and move.get("receiver"):
+            transfer_index += 1
+            transfer_frame = ball_travel_end(
+                start, max(start + 1, int(move["end_frame"]))
+            )
+            pending_transfers.append((
+                transfer_frame,
+                int(move["order"]) * 10000 + transfer_index,
+                ball_id,
+                move["receiver"],
+            ))
+        elif move["type"] == "SHOT":
+            owners[ball_id] = (None, start, len(owners))
+    return balls
+
+
+def assign_ball_ids(balls, moves):
+    owners = {
+        ball["id"]: {
+            "player": ball["player"],
+            "acquired": int(ball.get("start_frame", 1)),
+            "index": index,
+        }
+        for index, ball in enumerate(balls)
+    }
+    pending_transfers = []
+    transfer_index = 0
+    assigned_moves = []
+    for move in sorted(moves, key=lambda item: (item["start_frame"], item["order"])):
+        start = int(move["start_frame"])
+        pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
+        while pending_transfers and pending_transfers[0][0] <= start:
+            frame, order, ball_id, receiver = pending_transfers.pop(0)
+            state = owners[ball_id]
+            state["player"] = receiver
+            state["acquired"] = frame
+            state["index"] = order
+        assigned_move = dict(move)
+        if move["type"] not in ("PASS", "DRIBBLE", "SHOT"):
+            assigned_moves.append(assigned_move)
+            continue
+        assigned_move.pop("ball_id", None)
+        candidates = [
+            (state["acquired"], state["index"], ball_id)
+            for ball_id, state in owners.items()
+            if state["player"] == move["player"] and state["acquired"] <= start
+        ]
+        if not candidates:
+            incoming_index = next(
+                (
+                    index for index, transfer in enumerate(pending_transfers)
+                    if transfer[3] == move["player"]
+                ),
+                None,
+            )
+            if incoming_index is not None:
+                frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                owners[ball_id] = {
+                    "player": receiver,
+                    "acquired": start,
+                    "index": order,
+                }
+                candidates = [(start, order, ball_id)]
+        if candidates:
+            ball_id = max(candidates)[2]
+            assigned_move["ball_id"] = ball_id
+            if move["type"] == "PASS" and move.get("receiver"):
+                transfer_index += 1
+                transfer_frame = ball_travel_end(
+                    start, max(start + 1, int(move["end_frame"]))
+                )
+                pending_transfers.append((
+                    transfer_frame,
+                    int(move["order"]) * 10000 + transfer_index,
+                    ball_id,
+                    move["receiver"],
+                ))
+            elif move["type"] == "SHOT":
+                owners[ball_id]["player"] = None
+        assigned_moves.append(assigned_move)
+    return assigned_moves
+
+
+def make_ball_action(ball, ball_record, moves, width, height, frame_end, assigned):
+    ball_id = ball_record["id"]
+    ball_moves = [
+        move for move in moves
+        if move.get("ball_id") == ball_id and move["type"] in ("PASS", "DRIBBLE", "SHOT")
+    ]
     for constraint in list(ball.constraints):
-        if constraint.name.startswith("Sketch Dribble Holder "):
+        if constraint.name.startswith(("Sketch Dribble Holder ", "Sketch Ball Holder ")):
             ball.constraints.remove(constraint)
-    if not ball_moves:
-        return None
     action = bpy.data.actions.new("Sketch Ball Motion")
     ball.animation_data_create()
     ball.animation_data.action = action
-
-    for move in ball_moves:
-        if move["type"] != "DRIBBLE":
-            continue
-        player_obj = assigned[move["player"]]
-        holder_name = player_obj.name.replace("APlayer", "Holder", 1)
-        holder = bpy.data.objects.get(holder_name)
-        if holder is None:
-            raise ValueError(
-                f"Could not find dribble holder {holder_name!r} for {move['player']}."
-            )
-        constraint = ball.constraints.new("COPY_LOCATION")
-        constraint.name = "Sketch Dribble Holder " + move["player"]
-        constraint.target = holder
-        start = int(move["start_frame"])
-        end = max(start + 1, int(move["end_frame"]))
-        if start > 1:
-            constraint.influence = 0.0
-            constraint.keyframe_insert(data_path="influence", frame=start - 1)
-        constraint.influence = 1.0
-        constraint.keyframe_insert(data_path="influence", frame=start)
-        constraint.keyframe_insert(data_path="influence", frame=end)
-        constraint.influence = 0.0
-        constraint.keyframe_insert(data_path="influence", frame=end + 1)
-
+    original_scale = ball.scale.copy()
+    start_frame = int(ball_record.get("start_frame", 1))
+    if start_frame > 1:
+        ball.scale = (0.0, 0.0, 0.0)
+        ball.keyframe_insert(data_path="scale", frame=1, group="Ball Visibility")
+        ball.scale = original_scale
+        ball.keyframe_insert(data_path="scale", frame=start_frame, group="Ball Visibility")
+    owner = ball_record["player"]
+    possession_start = start_frame
+    possession_intervals = []
+    initial_holder = player_holder_object(assigned[owner], owner)
+    ball.location = object_position_at_frame(initial_holder, start_frame)
+    ball.keyframe_insert(data_path="location", frame=start_frame, group="Ball Path")
+    goals = [
+        obj for obj in bpy.context.scene.objects
+        if obj.type == "MESH"
+        and obj.name.lower().startswith("goal")
+        and "area" not in obj.name.lower()
+    ]
     for move in sorted(ball_moves, key=lambda item: (item["start_frame"], item["order"])):
-        points = [world_position(point, width, height) for point in move["points"]]
         start = int(move["start_frame"])
         end = max(start + 1, int(move["end_frame"]))
-        for index in range(max(2, len(points))):
-            fraction = index / (max(2, len(points)) - 1)
-            frame = start + fraction * (end - start)
-            position = interpolate_path(points, fraction)
-            ball.location = (position.x, position.y, max(0.05, ball.location.z))
+        travel_end = ball_travel_end(start, end)
+        if move["type"] == "DRIBBLE":
+            continue
+        if move["type"] == "PASS":
+            if owner:
+                possession_intervals.append((owner, possession_start, start))
+            owner = None
+            points = pass_holder_path(
+                move,
+                start,
+                travel_end,
+                assigned,
+            )
+            owner = move.get("receiver")
+            possession_start = travel_end
+        else:
+            points = [world_position(point, width, height) for point in move["points"]]
+        if move["type"] == "SHOT":
+            ball_radius = min(ball.dimensions.x, ball.dimensions.y) / 2
+            origin = shot_start_position(move, ball_moves, width, height, assigned)
+            origin.z = max(ball_radius, origin.z)
+            points[0] = origin
+            if move.get("outcome", "GOAL") == "GOAL" and goals:
+                target = points[-1]
+                goal = min(
+                    goals,
+                    key=lambda obj: (obj.matrix_world.translation.xy - target.xy).length_squared,
+                )
+                points = goal_shot_trajectory(
+                    origin,
+                    target,
+                    goal,
+                    ball_radius,
+                    ball_radius,
+                )
+        if move["type"] == "SHOT":
+            if owner:
+                possession_intervals.append((owner, possession_start, start))
+            owner = None
+        for fraction, position in zip(path_fractions(points), points):
+            frame = start + fraction * (travel_end - start)
+            ball.location = (
+                position.x,
+                position.y,
+                max(min(ball.dimensions.x, ball.dimensions.y) / 2, position.z),
+            )
             ball.keyframe_insert(data_path="location", frame=frame, group="Ball Path")
-    final_move = max(ball_moves, key=lambda move: (move["end_frame"], move["order"]))
-    final_position = world_position(final_move["points"][-1], width, height)
-    ball.location = (final_position.x, final_position.y, max(0.05, ball.location.z))
-    ball.keyframe_insert(data_path="location", frame=frame_end + 1, group="Ball Path")
-    for curve in action.fcurves:
+    if owner:
+        possession_intervals.append((owner, possession_start, frame_end + 1))
+    for index, (player_id, interval_start, interval_end) in enumerate(possession_intervals):
+        if interval_end <= interval_start:
+            continue
+        holder = player_holder_object(assigned[player_id], player_id)
+        constraint = ball.constraints.new("COPY_LOCATION")
+        constraint.name = f"Sketch Ball Holder {ball_id}.{index}"
+        constraint.target = holder
+        if interval_start > 1:
+            constraint.influence = 0.0
+            constraint.keyframe_insert(data_path="influence", frame=interval_start - 1)
+        constraint.influence = 1.0
+        constraint.keyframe_insert(data_path="influence", frame=interval_start)
+        constraint.influence = 0.0
+        constraint.keyframe_insert(data_path="influence", frame=interval_end)
+    for curve in action_fcurves(action, ball.animation_data):
         for key in curve.keyframe_points:
-            key.interpolation = "CONSTANT" if curve.data_path.endswith(".influence") else "LINEAR"
+            key.interpolation = (
+                "CONSTANT"
+                if curve.data_path.endswith(".influence") or curve.data_path == "scale"
+                else "LINEAR"
+            )
     ball.animation_data.action = None
     return action
 
 
-def animate_saved_shots(moves, width, height):
+def animate_saved_shots(moves, width, height, assigned):
     goalies = [
         obj for obj in bpy.context.scene.objects
         if obj.type == "ARMATURE" and "goalie" in obj.name.lower()
@@ -404,20 +914,52 @@ def animate_saved_shots(moves, width, height):
                 if track.name.startswith("Sketch Shot Save "):
                     goalie.animation_data.nla_tracks.remove(track)
 
-    saved_shots = [
+    shots = [
         move for move in moves
-        if move["type"] == "SHOT" and move.get("outcome", "GOAL") == "SAVE"
+        if move["type"] == "SHOT"
     ]
-    for move in saved_shots:
+    if shots and not goalies:
+        if any(move.get("outcome", "GOAL") == "SAVE" for move in shots):
+            raise ValueError("A shot is marked Saved, but no goalkeeper armature exists in the Blender scene.")
+        return
+
+    ball = bpy.data.objects.get("Floorball1")
+    ball_radius = min(ball.dimensions.x, ball.dimensions.y) / 2 if ball else 0.075
+    goals = [
+        obj for obj in bpy.context.scene.objects
+        if obj.type == "MESH"
+        and obj.name.lower().startswith("goal")
+        and "area" not in obj.name.lower()
+    ]
+    ball_moves = [move for move in moves if move["type"] in ("PASS", "DRIBBLE", "SHOT")]
+    for move in shots:
         if not goalies:
             raise ValueError("A shot is marked Saved, but no goalkeeper armature exists in the Blender scene.")
         target = world_position(move["points"][-1], width, height)
-        goalie = min(
-            goalies,
-            key=lambda obj: (obj.matrix_world.translation - target).length_squared,
-        )
-        local_direction = goalie.matrix_world.inverted().to_3x3() @ (
-            target - goalie.matrix_world.translation
+        start = int(move["start_frame"])
+        end = ball_travel_end(start, max(start + 1, int(move["end_frame"])))
+        points = [world_position(point, width, height) for point in move["points"]]
+        origin = shot_start_position(move, ball_moves, width, height, assigned)
+        origin.z = max(ball_radius, origin.z)
+        points[0] = origin
+        if move.get("outcome", "GOAL") == "GOAL" and goals:
+            goal = min(
+                goals,
+                key=lambda obj: (obj.matrix_world.translation.xy - target.xy).length_squared,
+            )
+            points = goal_shot_trajectory(origin, target, goal, ball_radius, ball_radius)
+
+        approaches = [
+            closest_path_approach(points, goalie, start, end)
+            for goalie in goalies
+        ]
+        goalie_index = min(range(len(goalies)), key=lambda index: approaches[index][0])
+        distance, impact_frame, impact_position, goalie_matrix = approaches[goalie_index]
+        if move.get("outcome", "GOAL") != "SAVE" and distance > 1.5:
+            continue
+        goalie = goalies[goalie_index]
+        local_direction = goalie_matrix.inverted().to_3x3() @ (
+            impact_position - goalie_matrix.translation
         )
         save_side = "LeftSave" if local_direction.x < 0 else "RightSave"
         source_track, source_strip = find_nla_strip(goalie, save_side)
@@ -427,31 +969,84 @@ def animate_saved_shots(moves, width, height):
                 "for a saved shot."
             )
         source_track.mute = True
-        end = max(int(move["start_frame"]) + 1, int(move["end_frame"]))
         cycle_length = (
             (source_strip.action_frame_end - source_strip.action_frame_start)
             * source_strip.scale
         )
-        start = max(
-            int(move["start_frame"]),
-            round(end - max(1.0, cycle_length)),
-        )
+        save_end = impact_frame if move.get("outcome", "GOAL") != "SAVE" else end
+        start = max(int(move["start_frame"]), round(save_end - max(1.0, cycle_length)))
         add_template_nla_strip(
             goalie,
             source_strip,
             f"Sketch Shot Save {move['order']}",
             f"Saved Shot - {move['order']}",
             start,
-            end,
+            max(start + 1, save_end),
         )
 
 
-def apply_exercise():
+def equipment_material(name, color):
+    material = bpy.data.materials.get(name)
+    if material is None:
+        material = bpy.data.materials.new(name)
+    material.diffuse_color = color
+    material.use_nodes = True
+    material.node_tree.nodes["Principled BSDF"].inputs["Base Color"].default_value = color
+    return material
+
+
+def create_equipment(items, width, height):
+    if not items:
+        return
+    cone_material = equipment_material("Sketch Cone Orange", (1.0, 0.22, 0.025, 1.0))
+    ball_material = equipment_material("Sketch Ball White", (0.92, 0.94, 1.0, 1.0))
+    for index, item in enumerate(items, start=1):
+        x, y, _ = world_position((float(item["x"]), float(item["y"])), width, height)
+        if item["type"] == "CONE":
+            bpy.ops.mesh.primitive_cone_add(
+                vertices=24,
+                radius1=0.11,
+                radius2=0.015,
+                depth=0.24,
+                location=(x, y, 0.12),
+            )
+            objects = [bpy.context.object]
+            objects[0].data.materials.append(cone_material)
+        else:
+            offsets = (
+                ((0.0, 0.0),)
+                if item["type"] == "BALL"
+                else ((-0.07, -0.035), (0.07, -0.035), (0.0, 0.075))
+            )
+            objects = []
+            for offset_x, offset_y in offsets:
+                bpy.ops.mesh.primitive_uv_sphere_add(
+                    segments=16,
+                    ring_count=8,
+                    radius=0.075,
+                    location=(x + offset_x, y + offset_y, 0.075),
+                )
+                ball = bpy.context.object
+                ball.data.materials.append(ball_material)
+                for polygon in ball.data.polygons:
+                    polygon.use_smooth = True
+                objects.append(ball)
+
+        for object_index, obj in enumerate(objects, start=1):
+            obj.name = f"Sketch Equipment {index}.{object_index}"
+            obj["sketch_generated_equipment"] = True
+
+
+def apply_exercise(render_mode=None, render_directory=None):
     exercise_path = find_exercise_file()
     with exercise_path.open("r", encoding="utf-8") as source:
         exercise = json.load(source)
+    upgrade_exercise_timeline(exercise)
     if exercise.get("format") != "floorball-exercise":
         raise ValueError("The selected JSON file is not a Floorball Exercise Sketch.")
+    if render_mode not in (None, "top", "perspective", "video"):
+        raise ValueError(f"Unknown render mode: {render_mode}")
+    rendering = render_mode is not None
 
     scene = bpy.context.scene
     scene.render.fps = int(exercise.get("fps", scene.render.fps))
@@ -462,6 +1057,10 @@ def apply_exercise():
     players = exercise["players"]
     queues = exercise.get("queues", [])
     movements = sorted(exercise.get("movements", []), key=lambda move: (move["start_frame"], move["order"]))
+    balls = exercise.get("balls")
+    if balls is None:
+        balls = infer_ball_assignments(movements)
+    movements = assign_ball_ids(balls, movements)
     by_id = {player["id"]: player for player in players}
     if len(by_id) != len(players):
         raise ValueError("The sketch contains duplicate player IDs.")
@@ -471,6 +1070,8 @@ def apply_exercise():
             obj.get("sketch_coach_id")
             or obj.get("sketch_generated_player")
             or obj.get("sketch_generated_queue")
+            or obj.get("sketch_generated_equipment")
+            or obj.get("sketch_generated_ball")
         ):
             bpy.data.objects.remove(obj, do_unlink=True)
 
@@ -533,6 +1134,11 @@ def apply_exercise():
             else duplicate_coach(coach_template, coach["id"])
         )
 
+    for obj in assigned.values():
+        unhide_object_tree(obj)
+
+    create_equipment(exercise.get("equipment", []), width, height)
+
     queue_ids = [queue["id"] for queue in queues]
     if len(set(queue_ids)) != len(queue_ids):
         raise ValueError("The sketch contains duplicate queue IDs.")
@@ -554,11 +1160,13 @@ def apply_exercise():
             duplicate.location = target + offset
             duplicate.rotation_mode = "XYZ"
             duplicate.rotation_euler.z = heading + math.pi / 2
+            unhide_object_tree(duplicate)
 
     frame_end = max(
-        [250]
+        [1 if rendering else 250]
         + [int(move["end_frame"]) for move in movements]
         + [int(key["frame"]) for player in players for key in player.get("keyframes", [])]
+        + [int(ball.get("start_frame", 1)) for ball in balls]
     )
 
     for player_id, obj in assigned.items():
@@ -571,25 +1179,93 @@ def apply_exercise():
         motion_action = make_motion_action(obj, player, player_moves, width, height, frame_end)
         add_nla_action(obj, motion_action, "Sketch Path", "Path - " + player_id, 1, frame_end)
         for move in player_moves:
-            track_name, source_strip = find_move_nla_strip(obj, move["type"])
+            move_start = int(move["start_frame"])
+            animation_start = move_start - 1 if move["type"] in ("PASS", "SHOT") else move_start
+            active_run = active_locomotion_move(move, player_moves, animation_start)
+            track_name, source_strip = find_move_nla_strip(
+                obj,
+                move["type"],
+                running=active_run is not None,
+            )
             if source_strip is None:
                 continue
             track_name.mute = True
-            if move["type"] == "SHOT":
-                cycle_length = (
-                    (source_strip.action_frame_end - source_strip.action_frame_start)
-                    * source_strip.scale
-                )
-                shot_start = int(move["start_frame"])
-                pose_start = max(1, shot_start - max(1, round(cycle_length * 0.5)))
+            if move["type"] in ("PASS", "SHOT"):
+                speed_multiplier = 2.0 if active_run else 1.0
+                if active_run:
+                    pose_start = max(
+                        int(active_run["start_frame"]),
+                        min(
+                            move_start - RUN_ACTION_ANTICIPATION_FRAMES,
+                            int(active_run["end_frame"]),
+                        ),
+                    )
+                elif move["type"] == "PASS":
+                    pose_start = max(
+                        1,
+                        move_start - PASS_STILL_ANTICIPATION_FRAMES,
+                    )
+                else:
+                    pose_start = move_start
+                move_end = int(move["end_frame"])
+                pose_end = max(pose_start + 1, move_end)
+                is_shot = move["type"] == "SHOT"
+                pose_label = "Shooting" if is_shot else "Passing"
+                pose_track = "Sketch Shot Pose " if is_shot else "Sketch Pass Pose "
+                if move["type"] == "PASS" and not active_run:
+                    idle_track, idle_strip = find_nla_strip(
+                        obj, IDLE_WITH_BALL_TRACK
+                    )
+                    if idle_strip is None:
+                        print(
+                            f"No {IDLE_WITH_BALL_TRACK} NLA strip on {player_id}; "
+                            "idle-with-ball animation skipped."
+                        )
+                    else:
+                        idle_track.mute = True
+                        idle_end = pose_start
+                        idle_start = max(
+                            1,
+                            idle_end - IDLE_WITH_BALL_DURATION_FRAMES,
+                        )
+                        add_template_nla_strip(
+                            obj,
+                            idle_strip,
+                            "Sketch Idle With Ball " + player_id,
+                            "Idle with ball - " + player_id + " - " + str(move["order"]),
+                            idle_start,
+                            idle_end,
+                        )
                 add_template_nla_strip(
                     obj,
                     source_strip,
-                    "Sketch Shot Pose " + player_id,
-                    "Shooting - " + player_id + " - " + str(move["order"]),
+                    pose_track + player_id,
+                    pose_label + " - " + player_id + " - " + str(move["order"]),
                     pose_start,
-                    max(pose_start + 1, shot_start),
+                    max(pose_start + 1, pose_end),
+                    speed_multiplier=speed_multiplier,
                 )
+                if is_shot:
+                    _, run_strip = find_move_nla_strip(obj, "RUN")
+                    next_move_start = min(
+                        (
+                            int(candidate["start_frame"])
+                            for candidate in player_moves
+                            if (candidate["start_frame"], candidate["order"])
+                            > (move["start_frame"], move["order"])
+                        ),
+                        default=move_end,
+                    )
+                    run_end = min(move_end, next_move_start)
+                    if run_strip is not None and run_end > pose_end:
+                        add_template_nla_strip(
+                            obj,
+                            run_strip,
+                            "Sketch Shot Run " + player_id,
+                            "Running after shooting - " + player_id + " - " + str(move["order"]),
+                            pose_end,
+                            run_end,
+                        )
                 continue
             add_template_nla_strip(
                 obj,
@@ -600,21 +1276,49 @@ def apply_exercise():
                 int(move["end_frame"]),
             )
         for move in player_moves:
-            if move["type"] in MOVE_NLA_TRACKS and find_move_nla_strip(obj, move["type"])[1] is None:
+            move_start = int(move["start_frame"])
+            animation_start = move_start - 1 if move["type"] in ("PASS", "SHOT") else move_start
+            active_run = active_locomotion_move(move, player_moves, animation_start)
+            if move["type"] in MOVE_NLA_TRACKS and find_move_nla_strip(
+                obj,
+                move["type"],
+                running=active_run is not None,
+            )[1] is None:
                 print(
                     f"No matching native NLA strip for {move['type']} on {player_id}; "
                     "pose animation skipped."
                 )
 
-    animate_saved_shots(movements, width, height)
+    animate_saved_shots(movements, width, height, assigned)
 
-    ball = bpy.data.objects.get("Floorball1")
-    if ball:
-        remove_generated_tracks(ball)
-        ball_action = make_ball_action(ball, movements, width, height, frame_end, assigned)
-        if ball_action:
-            add_nla_action(ball, ball_action, "Sketch Ball", "Ball - Exercise", 1, frame_end)
-    elif any(move["type"] in ("PASS", "DRIBBLE", "SHOT") for move in movements):
+    ball_template = bpy.data.objects.get("Floorball1")
+    if ball_template and balls:
+        for index, ball_record in enumerate(balls):
+            ball = (
+                ball_template
+                if index == 0
+                else duplicate_ball(ball_template, ball_record["id"])
+            )
+            remove_generated_tracks(ball)
+            ball_action = make_ball_action(
+                ball,
+                ball_record,
+                movements,
+                width,
+                height,
+                frame_end,
+                assigned,
+            )
+            if ball_action:
+                add_nla_action(
+                    ball,
+                    ball_action,
+                    "Sketch Ball " + ball_record["id"],
+                    "Ball - " + ball_record["id"],
+                    1,
+                    frame_end,
+                )
+    elif balls:
         raise ValueError("Could not find Floorball1 in the Blender scene for ball movement.")
 
     scene.frame_start = 1
@@ -626,11 +1330,45 @@ def apply_exercise():
             bpy.ops.screen.animation_play()
         return None
 
-    bpy.app.timers.register(start_preview, first_interval=0.5)
+    if not rendering:
+        bpy.app.timers.register(start_preview, first_interval=0.5)
 
     print(f"Applied {len(movements)} movement(s) from {exercise_path}.")
     print("Player mapping:", {key: value.name for key, value in assigned.items()})
     print("Run pose uses each player's existing Running NLA strip.")
 
+    if rendering:
+        if not render_directory:
+            raise ValueError("A render output directory is required for rendering.")
+        output_directory = Path(render_directory)
+        output_directory.mkdir(parents=True, exist_ok=True)
+        if render_mode == "video":
+            render_video_cameras(scene, output_directory)
+        else:
+            ensure_camera(scene, render_mode, width, height)
+            scene.frame_set(1)
+            scene.render.image_settings.file_format = "PNG"
+            scene.render.filepath = str(
+                output_directory / f"{render_mode}_view.png"
+            )
+            bpy.ops.render.render(write_still=True)
 
-apply_exercise()
+
+arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
+render_mode = None
+render_directory = None
+if "--render-mode" in arguments:
+    render_index = arguments.index("--render-mode")
+    if render_index + 2 >= len(arguments):
+        raise ValueError("--render-mode requires a mode and output directory.")
+    render_mode = arguments[render_index + 1]
+    render_directory = arguments[render_index + 2]
+elif "--render-animation" in arguments:
+    render_index = arguments.index("--render-animation")
+    render_mode = "video"
+    render_directory = (
+        arguments[render_index + 1]
+        if render_index + 1 < len(arguments)
+        else None
+    )
+apply_exercise(render_mode, render_directory)
