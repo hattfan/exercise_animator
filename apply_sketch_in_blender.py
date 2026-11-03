@@ -26,6 +26,10 @@ PASS_STILL_ANTICIPATION_FRAMES = 12
 RUN_ACTION_ANTICIPATION_FRAMES = 13
 IDLE_WITH_BALL_TRACK = "IdleWithBall"
 IDLE_WITH_BALL_DURATION_FRAMES = 12
+GOALIE_SAVE_END_DELAY_FRAMES = 14
+GOALIE_SAVE_DURATION_MULTIPLIER = 1.5
+GOAL_PLACEMENT_OPTIONS = {"none", "both", "left", "right"}
+STANDARD_GOAL_LINE_INSET_RATIO = 3.5 / 40.0
 
 
 def upgrade_exercise_timeline(exercise):
@@ -237,6 +241,53 @@ def duplicate_ball(template, player_id):
 
 def world_position(point, width, height):
     return Vector(((point[0] - 0.5) * width, (point[1] - 0.5) * height, 0.0))
+
+
+def place_goals(placement, width):
+    if not isinstance(placement, str) or placement not in GOAL_PLACEMENT_OPTIONS:
+        raise ValueError(f"Unknown goal placement: {placement!r}")
+
+    goals = [
+        obj for obj in bpy.context.scene.objects
+        if obj.type == "MESH"
+        and obj.name.lower().startswith("goal")
+        and "area" not in obj.name.lower()
+    ]
+    if placement != "none" and len(goals) != 2:
+        raise ValueError(
+            f"Goal placement {placement!r} requires two goal meshes; found {len(goals)}."
+        )
+    if len(goals) == 2:
+        if {goal.get("sketch_goal_side") for goal in goals} != {"left", "right"}:
+            for index, goal in enumerate(
+                sorted(goals, key=lambda obj: obj.matrix_world.translation.x)
+            ):
+                goal["sketch_goal_side"] = "left" if index == 0 else "right"
+        goals.sort(key=lambda obj: obj["sketch_goal_side"])
+
+    for goal in goals:
+        on_left = goal.get("sketch_goal_side") == "left"
+        should_show = (
+            placement == "both"
+            or placement == ("left" if on_left else "right")
+        )
+        goal.hide_set(not should_show)
+        goal.hide_viewport = not should_show
+        goal.hide_render = not should_show
+        if not should_show:
+            continue
+
+        corners = [goal.matrix_world @ Vector(corner) for corner in goal.bound_box]
+        minimum_x = min(point.x for point in corners)
+        maximum_x = max(point.x for point in corners)
+        minimum_y = min(point.y for point in corners)
+        maximum_y = max(point.y for point in corners)
+        goal_line = width * STANDARD_GOAL_LINE_INSET_RATIO
+        edge_x = -width / 2 + goal_line if on_left else width / 2 - goal_line
+        front_x = maximum_x if on_left else minimum_x
+        matrix = goal.matrix_world.copy()
+        matrix.translation += Vector((edge_x - front_x, -(minimum_y + maximum_y) / 2, 0.0))
+        goal.matrix_world = matrix
 
 
 def interpolate_path(points, factor):
@@ -825,6 +876,7 @@ def make_ball_action(ball, ball_record, moves, width, height, frame_end, assigne
         if obj.type == "MESH"
         and obj.name.lower().startswith("goal")
         and "area" not in obj.name.lower()
+        and not obj.hide_render
     ]
     for move in sorted(ball_moves, key=lambda item: (item["start_frame"], item["order"])):
         start = int(move["start_frame"])
@@ -930,6 +982,7 @@ def animate_saved_shots(moves, width, height, assigned):
         if obj.type == "MESH"
         and obj.name.lower().startswith("goal")
         and "area" not in obj.name.lower()
+        and not obj.hide_render
     ]
     ball_moves = [move for move in moves if move["type"] in ("PASS", "DRIBBLE", "SHOT")]
     for move in shots:
@@ -961,7 +1014,7 @@ def animate_saved_shots(moves, width, height, assigned):
         local_direction = goalie_matrix.inverted().to_3x3() @ (
             impact_position - goalie_matrix.translation
         )
-        save_side = "LeftSave" if local_direction.x < 0 else "RightSave"
+        save_side = "LeftSave" if local_direction.x > 0 else "RightSave"
         source_track, source_strip = find_nla_strip(goalie, save_side)
         if source_strip is None:
             raise ValueError(
@@ -973,8 +1026,15 @@ def animate_saved_shots(moves, width, height, assigned):
             (source_strip.action_frame_end - source_strip.action_frame_start)
             * source_strip.scale
         )
-        save_end = impact_frame if move.get("outcome", "GOAL") != "SAVE" else end
-        start = max(int(move["start_frame"]), round(save_end - max(1.0, cycle_length)))
+        save_end = (
+            impact_frame if move.get("outcome", "GOAL") != "SAVE" else end
+        ) + GOALIE_SAVE_END_DELAY_FRAMES
+        save_duration = max(
+            1,
+            round(cycle_length * GOALIE_SAVE_DURATION_MULTIPLIER),
+        )
+        start = max(1, save_end - save_duration)
+        actual_duration = max(1, save_end - start)
         add_template_nla_strip(
             goalie,
             source_strip,
@@ -982,6 +1042,7 @@ def animate_saved_shots(moves, width, height, assigned):
             f"Saved Shot - {move['order']}",
             start,
             max(start + 1, save_end),
+            speed_multiplier=max(0.01, cycle_length / actual_duration),
         )
 
 
@@ -1054,6 +1115,7 @@ def apply_exercise(render_mode=None, render_directory=None):
     coordinate_system = exercise["coordinate_system"]
     width = float(coordinate_system["rink_width_m"])
     height = float(coordinate_system["rink_height_m"])
+    place_goals(exercise.get("goal_placement", "none"), width)
     players = exercise["players"]
     queues = exercise.get("queues", [])
     movements = sorted(exercise.get("movements", []), key=lambda move: (move["start_frame"], move["order"]))
@@ -1178,6 +1240,23 @@ def apply_exercise(render_mode=None, render_directory=None):
                 constraint.mute = True
         motion_action = make_motion_action(obj, player, player_moves, width, height, frame_end)
         add_nla_action(obj, motion_action, "Sketch Path", "Path - " + player_id, 1, frame_end)
+        if player.get("role") == "coach":
+            idle_track, idle_strip = find_nla_strip(obj, IDLE_WITH_BALL_TRACK)
+            if idle_strip is None:
+                print(
+                    f"No {IDLE_WITH_BALL_TRACK} NLA strip on {player_id}; "
+                    "idle-with-ball animation skipped."
+                )
+            else:
+                idle_track.mute = True
+                add_template_nla_strip(
+                    obj,
+                    idle_strip,
+                    "Sketch Idle With Ball " + player_id,
+                    "Idle with ball - " + player_id,
+                    1,
+                    frame_end,
+                )
         for move in player_moves:
             move_start = int(move["start_frame"])
             animation_start = move_start - 1 if move["type"] in ("PASS", "SHOT") else move_start
@@ -1212,7 +1291,11 @@ def apply_exercise(render_mode=None, render_directory=None):
                 is_shot = move["type"] == "SHOT"
                 pose_label = "Shooting" if is_shot else "Passing"
                 pose_track = "Sketch Shot Pose " if is_shot else "Sketch Pass Pose "
-                if move["type"] == "PASS" and not active_run:
+                if (
+                    move["type"] == "PASS"
+                    and not active_run
+                    and player.get("role") != "coach"
+                ):
                     idle_track, idle_strip = find_nla_strip(
                         obj, IDLE_WITH_BALL_TRACK
                     )

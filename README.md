@@ -5,7 +5,10 @@
 The timeline groups movements into player lanes and a ball lane. Hatched regions
 mark overlapping movements. Passes and shots move the ball at 2x movement speed.
 Still-pass animations start 12 frames before the pass and ball movement.
-Before each still pass, the passer—including a coach—plays **IdleWithBall**.
+Coaches play **IdleWithBall** throughout the exercise; **PassingStill** replaces
+it only for a still pass. Idle animations are not displayed in the timeline.
+Other players play **IdleWithBall** before a still pass.
+Goalkeeper save movements appear in the goalkeeper's timeline row.
 Running pass and shot animations start 13 frames before the movement and
 overlap the locomotion.
 New runs and dribbles start at the previous locomotion endpoint and continue

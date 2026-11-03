@@ -13,8 +13,14 @@ class FakeTimelineCanvas:
 
 
 class FakeVariable:
+    def __init__(self, value=None):
+        self.value = value
+
     def set(self, _value):
-        pass
+        self.value = _value
+
+    def get(self):
+        return self.value
 
 
 class TimelineSchedulingTests(unittest.TestCase):
@@ -23,6 +29,7 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.sketch.players = [{"id": "R1"}, {"id": "Coach"}]
         self.sketch.balls = [{"id": "Ball1", "player": "R1", "start_frame": 1}]
         self.sketch.moves = []
+        self.sketch.timeline_marquee = None
 
     def test_run_continues_after_previous_locomotion_despite_overlapping_pass(self):
         self.sketch.moves = [
@@ -54,6 +61,7 @@ class TimelineSchedulingTests(unittest.TestCase):
             {
                 "order": 3, "type": "PASS", "player": "Coach",
                 "receiver": "R1", "start_frame": 70, "end_frame": 90,
+                "points": [(0.8, 0.3), (0.32, 0.79)],
             },
         ]
 
@@ -77,6 +85,7 @@ class TimelineSchedulingTests(unittest.TestCase):
             (incoming["start_frame"], incoming["end_frame"]),
             (60, 80),
         )
+        self.assertEqual(incoming["points"], [(0.8, 0.3), (0.32, 0.79)])
         self.assertEqual(
             incoming["start_frame"]
             + round(
@@ -176,7 +185,7 @@ class TimelineSchedulingTests(unittest.TestCase):
             {1: "Ball1", 2: "Ball1", 3: "Ball1"},
         )
 
-    def test_still_pass_animation_starts_before_pass_and_ball_travel(self):
+    def test_still_pass_starts_before_pass_without_showing_idle_with_ball(self):
         move = {
             "order": 1, "type": "PASS", "player": "Coach",
             "receiver": "R1", "start_frame": 70, "end_frame": 88,
@@ -188,19 +197,64 @@ class TimelineSchedulingTests(unittest.TestCase):
             if row["label"] == "Coach"
         )
 
-        receiving = next(
-            event for event in coach_row["events"]
-            if event.get("label") == "Idle with ball"
-        )
         passing = next(
             event for event in coach_row["events"]
-            if event["move"] is move and event.get("interactive", True)
+            if event["move"] is move
         )
-        self.assertEqual((receiving["start"], receiving["end"]), (46, 58))
         self.assertEqual((passing["start"], passing["end"]), (58, 88))
-        self.assertFalse(receiving["interactive"])
+        self.assertFalse(any(
+            event.get("label") == "IdleWithBall"
+            for event in coach_row["events"]
+        ))
 
-    def test_ball_reaches_receiver_position_at_arrival_frame(self):
+    def test_coach_timeline_shows_only_the_actual_pass_event(self):
+        self.sketch.players = [{"id": "Coach", "role": "coach"}]
+        passing = {
+            "order": 1, "type": "PASS", "player": "Coach",
+            "receiver": "R1", "start_frame": 70, "end_frame": 90,
+            "points": [(0.8, 0.3), (0.32, 0.79)],
+        }
+        self.sketch.moves = [passing]
+
+        coach_row = self.sketch._timeline_rows(self.sketch.moves)[0]
+        pass_events = [
+            event for event in coach_row["events"]
+            if event["move"] is passing
+        ]
+
+        self.assertFalse(any(
+            event.get("label") == "IdleWithBall"
+            for event in coach_row["events"]
+        ))
+        self.assertEqual(len(pass_events), 1)
+        self.assertEqual((pass_events[0]["start"], pass_events[0]["end"]), (58, 90))
+
+    def test_goalkeeper_save_is_shown_on_goalkeeper_timeline(self):
+        self.sketch.players = [
+            {"id": "R1", "x": 0.8, "y": 0.5},
+            {"id": "RGK1", "x": 0.3, "y": 0.5, "role": "goalkeeper"},
+        ]
+        self.sketch.balls = [{"id": "Ball1", "player": "R1", "start_frame": 1}]
+        shot = {
+            "order": 1, "type": "SHOT", "player": "R1",
+            "start_frame": 10, "end_frame": 30,
+            "points": [(0.8, 0.5), (0.1, 0.5)],
+        }
+        self.sketch.moves = [shot]
+
+        goalie_row = next(
+            row for row in self.sketch._timeline_rows(self.sketch.moves)
+            if row["label"] == "RGK1"
+        )
+        save = next(
+            event for event in goalie_row["events"]
+            if event.get("label") == "Goalie Save"
+        )
+
+        self.assertEqual((save["start"], save["end"]), (10, 31))
+        self.assertFalse(save["interactive"])
+
+    def test_ball_follows_the_stored_pass_path_to_its_endpoint(self):
         self.sketch.players = [{"id": "R1"}, {"id": "Coach"}]
         self.sketch.moves = [{
             "order": 1, "type": "PASS", "player": "R1",
@@ -211,7 +265,31 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         positions = self.sketch._ball_positions_at_frame(20)
 
-        self.assertEqual(positions, [(0.2, 0.5)])
+        self.assertEqual(positions, [(0.9, 0.9)])
+
+    def test_hiding_a_ball_hides_its_pass_arrow_and_preview_marker(self):
+        ball = {
+            "id": "Ball1", "player": "R1", "start_frame": 1,
+            "show_paths": False,
+        }
+        passing = {
+            "order": 1, "type": "PASS", "player": "R1",
+            "receiver": "Coach", "start_frame": 10, "end_frame": 30,
+            "points": [(0.1, 0.1), (0.9, 0.9)],
+        }
+        self.sketch.balls = [ball]
+        self.sketch.moves = [passing]
+        assignments = self.sketch._ball_move_assignments()
+
+        self.assertFalse(self.sketch._ball_path_visible(passing, assignments))
+        self.assertEqual(
+            self.sketch._ball_positions_at_frame(20, visible_only=True),
+            [],
+        )
+        self.assertEqual(
+            self.sketch._ball_positions_at_frame(20),
+            [(0.9, 0.9)],
+        )
 
     def test_locomotion_starts_at_previous_locomotion_endpoint(self):
         endpoint = (0.72, 0.41)
@@ -269,6 +347,40 @@ class TimelineSchedulingTests(unittest.TestCase):
                 [next_running_point, (0.6, 0.5)], "R1", 6
             )[0],
             receive_point,
+        )
+
+    def test_running_after_pass_does_not_jump_back_to_earlier_receive_point(self):
+        run_endpoint = (0.24, 0.49)
+        receive_point = (0.264, 0.488)
+        self.sketch.moves = [
+            {
+                "order": 3, "type": "RUN", "player": "R1",
+                "start_frame": 49, "end_frame": 77,
+                "points": [(0.336, 0.484), run_endpoint],
+            },
+            {
+                "order": 4, "type": "PASS", "player": "Coach",
+                "receiver": "R1", "start_frame": 60, "end_frame": 79,
+                "points": [(0.16, 0.706), receive_point],
+            },
+            {
+                "order": 5, "type": "SHOT", "player": "R1",
+                "start_frame": 70, "end_frame": 89,
+                "points": [receive_point, (0.1, 0.54)],
+            },
+        ]
+        self.sketch.order_var = FakeVariable()
+        self.sketch.order_var.get = lambda: 6
+
+        self.assertEqual(
+            self.sketch._movement_start_position({"id": "R1"}),
+            run_endpoint,
+        )
+        self.assertEqual(
+            self.sketch._anchor_locomotion_path(
+                [(0.7, 0.4), (0.6, 0.5)], "R1", 6
+            )[0],
+            run_endpoint,
         )
 
     def test_canvas_zoom_keeps_normalized_positions_aligned(self):
@@ -336,6 +448,159 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         self.assertIs(self.sketch.selected_timeline_move, target)
         self.assertIs(self.sketch.timeline_drag["move"], target)
+
+    def test_shift_click_selects_and_drags_multiple_movements_together(self):
+        first = {
+            "order": 1, "type": "RUN", "player": "R1",
+            "start_frame": 10, "end_frame": 20, "points": [(0, 0), (1, 1)],
+        }
+        second = {
+            "order": 2, "type": "RUN", "player": "Coach",
+            "start_frame": 40, "end_frame": 50, "points": [(0, 0), (1, 1)],
+        }
+        untouched = {
+            "order": 3, "type": "RUN", "player": "R1",
+            "start_frame": 70, "end_frame": 80, "points": [(0, 0), (1, 1)],
+        }
+        self.sketch.moves = [first, second, untouched]
+        self.sketch.selected_timeline_move = None
+        self.sketch.selected_timeline_moves = []
+        self.sketch.timeline_ripple_var = FakeVariable(False)
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch.timeline_zoom = 4
+        self.sketch.timeline_rows = [
+            {
+                "kind": "player", "top": 30, "height": 30,
+                "events": [{
+                    "left": 180, "right": 220, "top": 35, "bottom": 50,
+                    "move": first,
+                }],
+            },
+            {
+                "kind": "player", "top": 60, "height": 30,
+                "events": [{
+                    "left": 240, "right": 280, "top": 65, "bottom": 80,
+                    "move": second,
+                }],
+            },
+        ]
+        self.sketch.timeline_speed_var = FakeVariable()
+        self.sketch._capture_undo_state = lambda: {"moves": []}
+        self.sketch._draw_timeline = lambda: None
+        self.sketch._frame_changed = lambda: None
+
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=200, y=40, state=0))
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=250, y=70, state=0x0001))
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=262))
+
+        self.assertEqual(self.sketch.selected_timeline_moves, [first, second])
+        self.assertEqual((first["start_frame"], first["end_frame"]), (13, 23))
+        self.assertEqual((second["start_frame"], second["end_frame"]), (43, 53))
+        self.assertEqual((untouched["start_frame"], untouched["end_frame"]), (70, 80))
+
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=250, y=70, state=0x0004))
+        self.assertEqual(self.sketch.selected_timeline_moves, [first])
+        self.assertIs(self.sketch.selected_timeline_move, first)
+
+    def test_dragging_empty_timeline_space_box_selects_intersecting_movements(self):
+        first = {"order": 1, "type": "RUN", "player": "R1", "speed": 1.0}
+        second = {"order": 2, "type": "PASS", "player": "Coach", "speed": 1.0}
+        outside = {"order": 3, "type": "SHOT", "player": "R1", "speed": 1.0}
+        self.sketch.selected_timeline_move = None
+        self.sketch.selected_timeline_moves = []
+        self.sketch.timeline_marquee = None
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch.timeline_speed_var = FakeVariable()
+        self.sketch.timeline_rows = [
+            {
+                "top": 30, "height": 30,
+                "events": [{
+                    "left": 180, "right": 220, "top": 35, "bottom": 50,
+                    "move": first,
+                }],
+            },
+            {
+                "top": 60, "height": 30,
+                "events": [{
+                    "left": 240, "right": 280, "top": 65, "bottom": 80,
+                    "move": second,
+                }],
+            },
+            {
+                "top": 90, "height": 30,
+                "events": [{
+                    "left": 300, "right": 340, "top": 95, "bottom": 110,
+                    "move": outside,
+                }],
+            },
+        ]
+        self.sketch._draw_timeline = lambda: None
+
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=181, y=31, state=0))
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=261, y=72))
+        self.sketch._timeline_mouse_up(SimpleNamespace())
+
+        self.assertEqual(self.sketch.selected_timeline_moves, [first, second])
+        self.assertIs(self.sketch.selected_timeline_move, second)
+
+    def _resize_with_ripple(self, enabled):
+        selected = {
+            "order": 1, "type": "RUN", "player": "R1",
+            "start_frame": 10, "end_frame": 30, "points": [(0, 0), (1, 1)],
+        }
+        following = {
+            "order": 2, "type": "RUN", "player": "Coach",
+            "start_frame": 30, "end_frame": 50, "points": [(0, 0), (1, 1)],
+        }
+        overlapping = {
+            "order": 3, "type": "RUN", "player": "R1",
+            "start_frame": 20, "end_frame": 40, "points": [(0, 0), (1, 1)],
+        }
+        later = {
+            "order": 4, "type": "RUN", "player": "Coach",
+            "start_frame": 45, "end_frame": 60, "points": [(0, 0), (1, 1)],
+        }
+        self.sketch.moves = [selected, following, overlapping, later]
+        self.sketch.timeline_ripple_var = FakeVariable(enabled)
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch.timeline_zoom = 4
+        self.sketch.timeline_rows = [{
+            "kind": "player", "top": 30, "height": 40,
+            "events": [{
+                "left": 180, "right": 220, "top": 35, "bottom": 50,
+                "move": selected,
+            }],
+        }]
+        self.sketch.timeline_speed_var = FakeVariable()
+        self.sketch._capture_undo_state = lambda: {"moves": []}
+        self.sketch._draw_timeline = lambda: None
+        self.sketch._frame_changed = lambda: None
+        self.sketch._movement_duration_frames = lambda *_args: 100
+
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=220, y=40))
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=204))
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=200))
+        return selected, following, overlapping, later
+
+    def test_disabled_ripple_edit_leaves_later_movements_unchanged(self):
+        selected, following, overlapping, later = self._resize_with_ripple(False)
+
+        self.assertEqual(selected["end_frame"], 25)
+        self.assertEqual((following["start_frame"], following["end_frame"]), (30, 50))
+        self.assertEqual((overlapping["start_frame"], overlapping["end_frame"]), (20, 40))
+        self.assertEqual((later["start_frame"], later["end_frame"]), (45, 60))
+
+    def test_ripple_edit_shifts_later_moves_and_preserves_their_overlaps(self):
+        selected, following, overlapping, later = self._resize_with_ripple(True)
+
+        self.assertEqual(selected["end_frame"], 25)
+        self.assertEqual((following["start_frame"], following["end_frame"]), (25, 45))
+        self.assertEqual((overlapping["start_frame"], overlapping["end_frame"]), (15, 35))
+        self.assertEqual((later["start_frame"], later["end_frame"]), (40, 55))
+        self.assertEqual(
+            selected["end_frame"] - overlapping["start_frame"],
+            10,
+        )
 
 
 if __name__ == "__main__":
