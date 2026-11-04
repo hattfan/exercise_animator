@@ -629,7 +629,7 @@ class FloorballSketch:
         view_panel.pack(fill="x", pady=(0, 6))
         ttk.Button(
             view_panel,
-            text="Render top view",
+            text="Render top view (frame 0)",
             style="Tool.TButton",
             command=lambda: self._launch_blender(render_mode="top"),
         ).pack(fill="x", pady=2)
@@ -3026,6 +3026,7 @@ class FloorballSketch:
             "equipment": self.equipment,
             "balls": self.balls,
             "movements": movements,
+            "show_movement_numbers": self.show_movement_numbers_var.get(),
         }
 
     def _write_exercise(self, path):
@@ -3076,6 +3077,11 @@ class FloorballSketch:
                 for move in moves
             ):
                 raise ValueError("The exercise contains an invalid direct-pass setting.")
+            if (
+                "show_movement_numbers" in exercise
+                and not isinstance(exercise["show_movement_numbers"], bool)
+            ):
+                raise ValueError("The exercise contains an invalid movement-number setting.")
             if any(not isinstance(player, dict) or "id" not in player for player in players):
                 raise ValueError("The exercise contains an invalid player.")
             if any(not isinstance(queue, dict) or "id" not in queue for queue in queues):
@@ -3116,6 +3122,9 @@ class FloorballSketch:
         self.equipment = equipment
         self.balls = balls
         self.moves = moves
+        self.show_movement_numbers_var.set(
+            exercise.get("show_movement_numbers", True)
+        )
         self.exercise_name_var.set(exercise.get("exercise_name", "Floorball exercise"))
         self.voice_audio_var.set(exercise.get("voice_audio", ""))
         self.voice_intro_var.set(exercise.get("voice_intro", ""))

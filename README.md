@@ -35,11 +35,12 @@ Render / export panel and open this file to restore the setup without redrawing.
 ## Rendering and exercise video
 
 Install the video dependency with `python -m pip install -r requirements.txt`.
-The right panel can render a top-view PNG or a perspective-view PNG. To create
-a video, enter an exercise name and optionally choose an intro voice-over, a
-voice-over for the exercise, and music. `music.mp3` beside the app is selected
-by default when present. The app renders `OverviewCamera` and `ActionCamera`
-separately, then combines them after a four-second-or-longer logo/title intro.
-Music starts when the exercise voice-over ends and fills the remainder. The
-final MP4 uses the exercise name and is saved with the camera clips in a
-timestamped folder under `renders/`.
+The right panel can render a top-view or perspective-view PNG from frame 0,
+with upright player labels and movement numbers. The arrows and labels are
+hidden from frame 1 onward. To create a video, enter an exercise name and
+optionally choose an intro voice-over, a voice-over for the exercise, and
+music. `music.mp3` beside the app is selected by default when present. The app
+renders `OverviewCamera` and `ActionCamera` separately, then combines them
+after a four-second-or-longer logo/title intro. Music starts when the exercise
+voice-over ends and fills the remainder. The final MP4 uses the exercise name
+and is saved with the camera clips in a timestamped folder under `renders/`.

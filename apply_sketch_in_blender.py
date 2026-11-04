@@ -584,6 +584,10 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
         heading = math.radians(float(player["facing_degrees"])) + math.pi / 2
         obj.rotation_euler.z = heading
     initial = player.get("keyframes", [])
+    start_pose = min(initial, key=lambda key: key["frame"]) if initial else player
+    obj.location = world_position((start_pose["x"], start_pose["y"]), width, height)
+    obj.keyframe_insert(data_path="location", frame=0, group="Path")
+    obj.keyframe_insert(data_path="rotation_euler", index=2, frame=0, group="Facing")
     if initial:
         for key in sorted(initial, key=lambda item: item["frame"]):
             obj.location = world_position((key["x"], key["y"]), width, height)
@@ -811,6 +815,7 @@ def make_ball_action(ball, ball_record, moves, width, height, frame_end, assigne
     start_frame = int(ball_record.get("start_frame", 1))
     if start_frame > 1:
         ball.scale = (0.0, 0.0, 0.0)
+        ball.keyframe_insert(data_path="scale", frame=0, group="Ball Visibility")
         ball.keyframe_insert(data_path="scale", frame=1, group="Ball Visibility")
         ball.scale = original_scale
         ball.keyframe_insert(data_path="scale", frame=start_frame, group="Ball Visibility")
@@ -819,6 +824,7 @@ def make_ball_action(ball, ball_record, moves, width, height, frame_end, assigne
     possession_intervals = []
     initial_holder = player_holder_object(assigned[owner], owner)
     ball.location = object_position_at_frame(initial_holder, start_frame)
+    ball.keyframe_insert(data_path="location", frame=0, group="Ball Path")
     ball.keyframe_insert(data_path="location", frame=start_frame, group="Ball Path")
     goals = [
         obj for obj in bpy.context.scene.objects
@@ -995,6 +1001,352 @@ def equipment_material(name, color):
     return material
 
 
+def dribble_arrow_points(points, width, height):
+    if len(points) < 2:
+        return points[:]
+    metric_points = [(point[0] * width, point[1] * height) for point in points]
+    segments = []
+    total_length = 0.0
+    for start, end in zip(metric_points, metric_points[1:]):
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length = math.hypot(dx, dy)
+        if length == 0:
+            continue
+        segments.append((start, end, length, total_length))
+        total_length += length
+    if not segments:
+        return points[:]
+
+    straight_tail = min(1.6, total_length)
+    sample_count = max(2, int(total_length * 12 / 0.85) + 1)
+    zigzag = []
+    segment_index = 0
+    for sample in range(sample_count + 1):
+        distance = total_length * sample / sample_count
+        while (
+            segment_index < len(segments) - 1
+            and distance > segments[segment_index][3] + segments[segment_index][2]
+        ):
+            segment_index += 1
+        start, end, length, segment_start = segments[segment_index]
+        factor = max(0.0, min(1.0, (distance - segment_start) / length))
+        dx, dy = (end[0] - start[0]) / length, (end[1] - start[1]) / length
+        tail_factor = min(1.0, max(0.0, (total_length - distance) / straight_tail))
+        offset = 0.12 * math.sin(math.tau * distance / 0.85) * tail_factor
+        if sample == sample_count - 1:
+            offset = 0.0
+        x = start[0] + (end[0] - start[0]) * factor - dy * offset
+        y = start[1] + (end[1] - start[1]) * factor + dx * offset
+        zigzag.append((x / width, y / height))
+    zigzag[0] = points[0]
+    zigzag[-1] = points[-1]
+    return zigzag
+
+
+def dashed_path_splines(points, dash_length=0.25, gap_length=0.20):
+    splines = []
+    pattern_length = dash_length + gap_length
+    distance_on_path = 0.0
+    for start, end in zip(points, points[1:]):
+        length = (end - start).length
+        if length <= 0:
+            continue
+        segment_offset = 0.0
+        while segment_offset < length:
+            pattern_offset = distance_on_path % pattern_length
+            drawing = pattern_offset < dash_length
+            interval = (dash_length - pattern_offset) if drawing else (pattern_length - pattern_offset)
+            interval = max(interval, 1e-6)
+            next_offset = min(length, segment_offset + interval)
+            if drawing and next_offset > segment_offset:
+                splines.append((
+                    start.lerp(end, segment_offset / length),
+                    start.lerp(end, next_offset / length),
+                ))
+            distance_on_path += next_offset - segment_offset
+            segment_offset = next_offset
+    return splines
+
+
+def animate_frame_zero_visibility(obj):
+    obj.hide_viewport = False
+    obj.hide_render = False
+    obj.keyframe_insert(data_path="hide_viewport", frame=0, group="Frame 0 Overlay")
+    obj.keyframe_insert(data_path="hide_render", frame=0, group="Frame 0 Overlay")
+    obj.hide_viewport = True
+    obj.hide_render = True
+    obj.keyframe_insert(data_path="hide_viewport", frame=1, group="Frame 0 Overlay")
+    obj.keyframe_insert(data_path="hide_render", frame=1, group="Frame 0 Overlay")
+    animation = obj.animation_data
+    if animation and animation.action:
+        for fcurve in action_fcurves(animation.action, animation):
+            for keyframe in fcurve.keyframe_points:
+                keyframe.interpolation = "CONSTANT"
+
+
+def create_arrow_object(scene, name, polylines, material, line_width=0.055):
+    curve = bpy.data.curves.new(name + " Curve", "CURVE")
+    curve.dimensions = "3D"
+    curve.resolution_u = 1
+    curve.bevel_depth = line_width / 2
+    curve.bevel_resolution = 2
+    for points in polylines:
+        if len(points) < 2:
+            continue
+        spline = curve.splines.new("POLY")
+        spline.points.add(len(points) - 1)
+        for point, position in zip(spline.points, points):
+            point.co = (position.x, position.y, position.z, 1.0)
+    if not curve.splines:
+        bpy.data.curves.remove(curve)
+        return None
+
+    obj = bpy.data.objects.new(name, curve)
+    scene.collection.objects.link(obj)
+    obj.data.materials.append(material)
+    obj["sketch_generated_arrow"] = True
+    animate_frame_zero_visibility(obj)
+    return obj
+
+
+def create_frame_zero_labels(
+    players,
+    movements,
+    width,
+    height,
+    show_movement_numbers=True,
+):
+    scene = bpy.context.scene
+    for obj in list(bpy.data.objects):
+        if obj.get("sketch_generated_frame0_label"):
+            obj_type = obj.type
+            data = obj.data
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if data.users == 0:
+                if obj_type == "FONT":
+                    bpy.data.curves.remove(data)
+                elif obj_type == "MESH":
+                    bpy.data.meshes.remove(data)
+
+    player_by_id = {player["id"]: player for player in players}
+    text_white = equipment_material("Sketch Frame 0 Label Text", (1.0, 1.0, 1.0, 1.0))
+    movement_white = equipment_material("Sketch Frame 0 Movement Number", (1.0, 1.0, 1.0, 1.0))
+    segments = 32
+    label_height = 2.4
+
+    def add_label(label, position, background, foreground, name, radius=0.38, size=0.42):
+        vertices = [
+            (
+                position.x + radius * math.cos(math.tau * index / segments),
+                position.y + radius * math.sin(math.tau * index / segments),
+                label_height,
+            )
+            for index in range(segments)
+        ]
+        mesh = bpy.data.meshes.new("Sketch Frame 0 Badge " + name)
+        mesh.from_pydata(vertices, [], [list(range(segments))])
+        mesh.update()
+        badge = bpy.data.objects.new("Sketch Frame 0 Badge " + name, mesh)
+        scene.collection.objects.link(badge)
+        badge.data.materials.append(background)
+        badge["sketch_generated_frame0_label"] = True
+        animate_frame_zero_visibility(badge)
+
+        text_data = bpy.data.curves.new("Sketch Frame 0 Text " + name, "FONT")
+        text_data.body = str(label)
+        text_data.align_x = "CENTER"
+        text_data.align_y = "CENTER"
+        text_data.size = size
+        text = bpy.data.objects.new("Sketch Frame 0 Text " + name, text_data)
+        text.location = (position.x, position.y, label_height + 0.01)
+        text.rotation_euler = (0.0, 0.0, 0.0)
+        scene.collection.objects.link(text)
+        text.data.materials.append(foreground)
+        text["sketch_generated_frame0_label"] = True
+        animate_frame_zero_visibility(text)
+
+    for player in players:
+        start_pose = min(
+            player.get("keyframes", []),
+            key=lambda key: key["frame"],
+            default=player,
+        )
+        position = world_position(
+            (float(start_pose["x"]), float(start_pose["y"])),
+            width,
+            height,
+        )
+        label = "GK" if player.get("role") == "goalkeeper" else str(player["id"])
+        if player.get("role") == "coach":
+            color_key, color = "Coach", (0.07, 0.07, 0.07, 1.0)
+        elif player.get("team") == "B":
+            color_key, color = "Blue", (0.14, 0.39, 0.68, 1.0)
+        else:
+            color_key, color = "Red", (0.77, 0.20, 0.20, 1.0)
+        background = equipment_material(
+            "Sketch Frame 0 Label " + color_key,
+            color,
+        )
+        add_label(
+            label,
+            position,
+            background,
+            text_white,
+            str(player["id"]),
+        )
+
+    if not show_movement_numbers:
+        return
+    for move in movements:
+        player = player_by_id.get(move["player"])
+        if (
+            not move.get("show_path", True)
+            or (player is not None and not player.get("show_paths", True))
+        ):
+            continue
+        points = move["points"]
+        if move["type"] == "DRIBBLE":
+            points = dribble_arrow_points(points, width, height)
+        elif move["type"] == "SHOT":
+            points = [points[0], points[-1]]
+        if len(points) < 2:
+            continue
+        point = points[len(points) // 2]
+        position = world_position(point, width, height)
+        if move["type"] == "SHOT":
+            color_key, color = "Shot", (0.94, 0.08, 0.44, 1.0)
+        elif player is None or player.get("role") != "coach":
+            if player and player.get("team") == "B":
+                color_key, color = "Blue", (0.30, 0.56, 0.88, 1.0)
+            else:
+                color_key, color = "Red", (0.85, 0.18, 0.18, 1.0)
+        else:
+            color_key, color = "Coach", (0.07, 0.07, 0.07, 1.0)
+        foreground = equipment_material(
+            "Sketch Frame 0 Number " + color_key,
+            color,
+        )
+        add_label(
+            move["order"],
+            position,
+            movement_white,
+            foreground,
+            "Move " + str(move["order"]),
+            radius=0.30,
+            size=0.36,
+        )
+
+
+def create_movement_arrows(movements, players, queues, width, height):
+    scene = bpy.context.scene
+    for obj in list(bpy.data.objects):
+        if obj.get("sketch_generated_arrow"):
+            curve = obj.data if obj.type == "CURVE" else None
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if curve is not None and curve.users == 0:
+                bpy.data.curves.remove(curve)
+
+    player_by_id = {player["id"]: player for player in players}
+    materials = {}
+
+    def arrow_material(key, color):
+        if key not in materials:
+            materials[key] = equipment_material("Sketch Arrow " + key, color)
+        return materials[key]
+
+    def add_arrow(name, points, material, dashed=False, line_width=0.055, head_length=0.25, head_width=0.105):
+        if len(points) < 2:
+            return
+        world_points = [world_position(point, width, height) for point in points]
+        for point in world_points:
+            point.z = 0.08
+        delta = world_points[-1] - world_points[-2]
+        if delta.length <= 1e-6:
+            return
+        direction = delta.normalized()
+        perpendicular = Vector((-direction.y, direction.x, 0.0))
+        head_base = world_points[-1] - direction * head_length
+        paths = (
+            dashed_path_splines(world_points) if dashed else [world_points]
+        )
+        arrowhead = (
+            [head_base + perpendicular * head_width, world_points[-1]],
+            [head_base - perpendicular * head_width, world_points[-1]],
+        )
+        create_arrow_object(
+            scene,
+            name,
+            [*paths, *arrowhead],
+            material,
+            line_width,
+        )
+
+    for move in movements:
+        player = player_by_id.get(move["player"])
+        if (
+            not move.get("show_path", True)
+            or (player is not None and not player.get("show_paths", True))
+        ):
+            continue
+        points = move["points"]
+        if move["type"] == "DRIBBLE":
+            points = dribble_arrow_points(points, width, height)
+        elif move["type"] == "SHOT":
+            points = [points[0], points[-1]]
+        if len(points) < 2:
+            continue
+        if move["type"] == "SHOT":
+            color_key, color = "Shot", (0.94, 0.08, 0.44, 1.0)
+        elif player is None or player.get("role") != "coach":
+            if player and player.get("team") == "B":
+                color_key, color = "Blue", (0.30, 0.56, 0.88, 1.0)
+            else:
+                color_key, color = "Red", (0.85, 0.18, 0.18, 1.0)
+        else:
+            color_key, color = "Coach", (0.07, 0.07, 0.07, 1.0)
+        add_arrow(
+            "Sketch Movement Arrow " + str(move["order"]),
+            points,
+            arrow_material(color_key, color),
+            dashed=move["type"] in ("PASS", "SHOT"),
+        )
+
+    white = arrow_material("Direction", (1.0, 1.0, 1.0, 1.0))
+    for player in players:
+        if not player.get("show_paths", True):
+            continue
+        center = world_position((float(player["x"]), float(player["y"])), width, height)
+        angle = math.radians(float(player.get("facing_degrees", 0.0)))
+        direction = Vector((math.cos(angle), math.sin(angle), 0.0))
+        start = center + direction * 0.26
+        end = center + direction * 0.50
+        add_arrow(
+            "Sketch Player Direction " + str(player["id"]),
+            [(start.x / width + 0.5, start.y / height + 0.5),
+             (end.x / width + 0.5, end.y / height + 0.5)],
+            white,
+            line_width=0.035,
+            head_length=0.13,
+            head_width=0.055,
+        )
+
+    for queue in queues:
+        center = world_position((float(queue["x"]), float(queue["y"])), width, height)
+        angle = math.radians(float(queue.get("facing_degrees", 0.0)))
+        direction = Vector((math.cos(angle), math.sin(angle), 0.0))
+        start = center + direction * 0.56
+        end = center + direction * 0.83
+        add_arrow(
+            "Sketch Queue Direction " + str(queue["id"]),
+            [(start.x / width + 0.5, start.y / height + 0.5),
+             (end.x / width + 0.5, end.y / height + 0.5)],
+            white,
+            line_width=0.035,
+            head_length=0.13,
+            head_width=0.055,
+        )
+
+
 def create_equipment(items, width, height):
     if not items:
         return
@@ -1138,6 +1490,14 @@ def apply_exercise(render_mode=None, render_directory=None):
         unhide_object_tree(obj)
 
     create_equipment(exercise.get("equipment", []), width, height)
+    create_movement_arrows(movements, players, queues, width, height)
+    create_frame_zero_labels(
+        players,
+        movements,
+        width,
+        height,
+        exercise.get("show_movement_numbers", True),
+    )
 
     queue_ids = [queue["id"] for queue in queues]
     if len(set(queue_ids)) != len(queue_ids):
@@ -1321,9 +1681,9 @@ def apply_exercise(render_mode=None, render_directory=None):
     elif balls:
         raise ValueError("Could not find Floorball1 in the Blender scene for ball movement.")
 
-    scene.frame_start = 1
+    scene.frame_start = 0
     scene.frame_end = frame_end
-    scene.frame_set(1)
+    scene.frame_set(0)
 
     def start_preview():
         if not bpy.app.background and bpy.context.screen and bpy.ops.screen.animation_play.poll():
@@ -1346,7 +1706,7 @@ def apply_exercise(render_mode=None, render_directory=None):
             render_video_cameras(scene, output_directory)
         else:
             ensure_camera(scene, render_mode, width, height)
-            scene.frame_set(1)
+            scene.frame_set(0)
             scene.render.image_settings.file_format = "PNG"
             scene.render.filepath = str(
                 output_directory / f"{render_mode}_view.png"
