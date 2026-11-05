@@ -29,7 +29,12 @@ IDLE_WITH_BALL_DURATION_FRAMES = 12
 GOALIE_SAVE_END_DELAY_FRAMES = 14
 GOALIE_SAVE_DURATION_MULTIPLIER = 1.5
 GOAL_PLACEMENT_OPTIONS = {"none", "both", "left", "right"}
-STANDARD_GOAL_LINE_INSET_RATIO = 3.5 / 40.0
+DEFAULT_GOAL_POSITIONS = {
+    "left": (0.1, 0.5),
+    "right": (0.9, 0.5),
+}
+BLENDER_GOAL_VERTICAL_OFFSET_RATIO = 0.012
+VIDEO_PLAYBACK_SPEED = 0.7
 
 
 def upgrade_exercise_timeline(exercise):
@@ -45,13 +50,28 @@ def upgrade_exercise_timeline(exercise):
     for player in exercise.get("players", []):
         for keyframe in player.get("keyframes", []):
             keyframe["frame"] = scale_frame(keyframe["frame"])
-    for ball in exercise.get("balls", []):
+    for ball in exercise.get("balls") or []:
         if "start_frame" in ball:
             ball["start_frame"] = scale_frame(ball["start_frame"])
     for move in exercise.get("movements", []):
         move["start_frame"] = scale_frame(move["start_frame"])
         move["end_frame"] = scale_frame(move["end_frame"])
     exercise["version"] = TIMELINE_SCALE_VERSION
+
+
+def stretch_exercise_timeline(exercise, scale):
+    def scale_frame(frame):
+        return 1 + round((int(frame) - 1) * scale)
+
+    for player in exercise.get("players", []):
+        for keyframe in player.get("keyframes", []):
+            keyframe["frame"] = scale_frame(keyframe["frame"])
+    for ball in exercise.get("balls") or []:
+        if "start_frame" in ball:
+            ball["start_frame"] = scale_frame(ball["start_frame"])
+    for move in exercise.get("movements", []):
+        move["start_frame"] = scale_frame(move["start_frame"])
+        move["end_frame"] = scale_frame(move["end_frame"])
 
 
 def find_exercise_file():
@@ -243,7 +263,7 @@ def world_position(point, width, height):
     return Vector(((point[0] - 0.5) * width, (point[1] - 0.5) * height, 0.0))
 
 
-def place_goals(placement, width):
+def place_goals(placement, width, height, goal_positions):
     if not isinstance(placement, str) or placement not in GOAL_PLACEMENT_OPTIONS:
         raise ValueError(f"Unknown goal placement: {placement!r}")
 
@@ -257,6 +277,22 @@ def place_goals(placement, width):
         raise ValueError(
             f"Goal placement {placement!r} requires two goal meshes; found {len(goals)}."
         )
+    if placement != "none":
+        if not isinstance(goal_positions, dict) or set(goal_positions) != {"left", "right"}:
+            raise ValueError("The exercise contains invalid goal positions.")
+        for side, point in goal_positions.items():
+            if (
+                not isinstance(point, (list, tuple))
+                or len(point) != 2
+                or any(
+                    isinstance(coordinate, bool)
+                    or not isinstance(coordinate, (int, float))
+                    or not math.isfinite(coordinate)
+                    or not 0.0 <= coordinate <= 1.0
+                    for coordinate in point
+                )
+            ):
+                raise ValueError(f"The exercise contains an invalid {side} goal position.")
     if len(goals) == 2:
         if {goal.get("sketch_goal_side") for goal in goals} != {"left", "right"}:
             for index, goal in enumerate(
@@ -277,16 +313,35 @@ def place_goals(placement, width):
         if not should_show:
             continue
 
+        base_rotation = goal.get("sketch_original_rotation")
+        if base_rotation is None:
+            base_rotation = list(goal.rotation_euler)
+            goal["sketch_original_rotation"] = base_rotation
+        goal.rotation_euler = Euler(
+            (
+                base_rotation[0],
+                base_rotation[1],
+                base_rotation[2] + (math.pi if on_left else 0.0),
+            ),
+            goal.rotation_mode,
+        )
         corners = [goal.matrix_world @ Vector(corner) for corner in goal.bound_box]
         minimum_x = min(point.x for point in corners)
         maximum_x = max(point.x for point in corners)
         minimum_y = min(point.y for point in corners)
         maximum_y = max(point.y for point in corners)
-        goal_line = width * STANDARD_GOAL_LINE_INSET_RATIO
-        edge_x = -width / 2 + goal_line if on_left else width / 2 - goal_line
-        front_x = maximum_x if on_left else minimum_x
+        goal_position = world_position(
+            goal_positions["left" if on_left else "right"],
+            width,
+            height,
+        )
+        goal_position.y += height * BLENDER_GOAL_VERTICAL_OFFSET_RATIO
         matrix = goal.matrix_world.copy()
-        matrix.translation += Vector((edge_x - front_x, -(minimum_y + maximum_y) / 2, 0.0))
+        matrix.translation += Vector((
+            goal_position.x - (minimum_x + maximum_x) / 2,
+            goal_position.y - (minimum_y + maximum_y) / 2,
+            0.0,
+        ))
         goal.matrix_world = matrix
 
 
@@ -369,55 +424,56 @@ def object_position_at_frame(obj, frame):
     return object_matrix_at_frame(obj, frame).translation
 
 
-def ensure_camera(scene, mode, width, height):
-    if mode == "top":
-        camera_data = bpy.data.cameras.get("Sketch Top Camera")
-        if camera_data is None:
-            camera_data = bpy.data.cameras.new("Sketch Top Camera")
-        camera = bpy.data.objects.get("Sketch Top Camera")
-        if camera is None:
-            camera = bpy.data.objects.new("Sketch Top Camera", camera_data)
-            scene.collection.objects.link(camera)
-        camera.data = camera_data
-        camera.location = (0.0, 0.0, max(width, height) * 1.5)
-        camera.rotation_euler = (0.0, 0.0, 0.0)
-        camera.data.type = "ORTHO"
-        aspect = scene.render.resolution_x / max(1, scene.render.resolution_y)
-        camera.data.ortho_scale = max(width, height * aspect) * 1.08
-        camera.data.clip_end = max(100.0, max(width, height) * 4)
-        scene.camera = camera
-    elif scene.camera is None:
-        camera_data = bpy.data.cameras.new("Sketch Perspective Camera")
-        camera = bpy.data.objects.new("Sketch Perspective Camera", camera_data)
-        scene.collection.objects.link(camera)
-        camera.location = (width * 0.65, -height * 0.8, max(width, height) * 0.8)
-        target = Vector((0.0, 0.0, 0.0))
-        camera.rotation_euler = (target - camera.location).to_track_quat("-Z", "Y").to_euler()
-        camera.data.lens = 50
-        camera.data.clip_end = max(500.0, max(width, height) * 10)
-        scene.camera = camera
-    return scene.camera
-
-
-def render_video_cameras(scene, output_directory):
+def configure_video_output(scene):
     scene.render.use_sequencer = False
+    scene.render.fps_base = 1.0
     scene.render.image_settings.media_type = "VIDEO"
     scene.render.image_settings.file_format = "FFMPEG"
     scene.render.ffmpeg.format = "MPEG4"
     scene.render.ffmpeg.codec = "H264"
     scene.render.ffmpeg.audio_codec = "AAC"
     scene.render.ffmpeg.audio_mixrate = 48000
+
+
+def render_video_camera(scene, camera, output_path):
+    configure_video_output(scene)
+    camera_markers = [
+        (marker, marker.camera)
+        for marker in scene.timeline_markers
+        if marker.camera is not None
+    ]
+    previous_camera = scene.camera
+    try:
+        for marker, _ in camera_markers:
+            marker.camera = camera
+        scene.frame_set(scene.frame_start)
+        scene.camera = camera
+        scene.render.filepath = str(output_path)
+        bpy.ops.render.render(animation=True, scene=scene.name)
+    finally:
+        for marker, marker_camera in camera_markers:
+            marker.camera = marker_camera
+        scene.camera = previous_camera
+
+
+def render_video_cameras(scene, output_directory):
     for camera_name, output_name in (
         ("OverviewCamera", "overview"),
         ("ActionCamera", "action"),
     ):
-        camera = bpy.data.objects.get(camera_name)
-        if camera is None or camera.type != "CAMERA":
-            raise ValueError(f"Could not find the {camera_name} camera in the Blender template.")
-        scene.camera = camera
-        scene.frame_set(scene.frame_start)
-        scene.render.filepath = str(output_directory / f"{output_name}.mp4")
-        bpy.ops.render.render(animation=True, scene=scene.name)
+        camera = get_render_camera(camera_name)
+        render_video_camera(
+            scene,
+            camera,
+            output_directory / f"{output_name}.mp4",
+        )
+
+
+def get_render_camera(camera_name):
+    camera = bpy.data.objects.get(camera_name)
+    if camera is None or camera.type != "CAMERA":
+        raise ValueError(f"Could not find the {camera_name} camera in the Blender template.")
+    return camera
 
 
 def player_holder_object(player_obj, player_id):
@@ -519,7 +575,7 @@ def find_move_nla_strip(obj, move_type, running=False):
     return None, None
 
 
-def active_locomotion_move(move, player_moves, frame=None):
+def active_locomotion_move(move, player_moves, frame=None, time_scale=1.0):
     frame = int(move["start_frame"]) if frame is None else int(frame)
     locomotion_moves = [
         candidate for candidate in player_moves
@@ -538,7 +594,7 @@ def active_locomotion_move(move, player_moves, frame=None):
     return max(
         (
             candidate for candidate in locomotion_moves
-            if 0 <= frame - int(candidate["end_frame"]) <= 6
+            if 0 <= frame - int(candidate["end_frame"]) <= round(6 * time_scale)
         ),
         key=lambda candidate: (candidate["end_frame"], candidate["order"]),
         default=None,
@@ -578,6 +634,7 @@ def add_template_nla_strip(
     start,
     end,
     speed_multiplier=1.0,
+    playback_speed=1.0,
 ):
     obj.animation_data_create()
     track = obj.animation_data.nla_tracks.new()
@@ -585,14 +642,15 @@ def add_template_nla_strip(
     strip = track.strips.new(strip_name, start, source_strip.action)
     strip.action_frame_start = source_strip.action_frame_start
     strip.action_frame_end = source_strip.action_frame_end
-    speed_multiplier = max(0.01, float(speed_multiplier))
+    playback_speed = max(0.01, float(playback_speed))
+    speed_multiplier = max(0.01, float(speed_multiplier) * playback_speed)
     strip.scale = source_strip.scale / speed_multiplier
     cycle_length = (
         (source_strip.action_frame_end - source_strip.action_frame_start)
         * strip.scale
     )
     duration = max(0.01, end - start)
-    blend_frames = min(8.0, duration / 2)
+    blend_frames = min(8.0 / playback_speed, duration / 2)
     strip.blend_in = blend_frames
     strip.blend_out = blend_frames
     if speed_multiplier > 1.0:
@@ -625,7 +683,7 @@ def action_fcurves(action, animation_data):
     return curves
 
 
-def make_motion_action(obj, player, moves, width, height, frame_end):
+def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=1.0):
     action = bpy.data.actions.new("Sketch Motion - " + player["id"])
     obj.animation_data_create()
     obj.animation_data.action = action
@@ -649,7 +707,7 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
         points = [world_position(point, width, height) for point in move["points"]]
         start = int(move["start_frame"])
         end = max(start + 1, int(move["end_frame"]))
-        heading_window = min(0.25, 4.0 / (end - start))
+        heading_window = min(0.25, 4.0 * time_scale / (end - start))
         move_start_heading = heading
         initial_path_heading = path_heading(
             points,
@@ -663,7 +721,7 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
             heading_offset -= math.tau
         while heading_offset < -math.pi:
             heading_offset += math.tau
-        heading_transition_frames = min(6.0, float(end - start))
+        heading_transition_frames = min(6.0 * time_scale, float(end - start))
         steps = max(2, len(points))
         for index in range(steps):
             fraction = index / (steps - 1)
@@ -694,7 +752,7 @@ def make_motion_action(obj, player, moves, width, height, frame_end):
         if move["type"] not in ("PASS", "SHOT"):
             points = [world_position(point, width, height) for point in move["points"]]
             move_duration = max(1, int(move["end_frame"]) - int(move["start_frame"]))
-            heading_window = min(0.25, 4.0 / move_duration)
+            heading_window = min(0.25, 4.0 * time_scale / move_duration)
             move_heading = path_heading(
                 points,
                 1.0,
@@ -955,7 +1013,7 @@ def make_ball_action(ball, ball_record, moves, width, height, frame_end, assigne
     return action
 
 
-def animate_saved_shots(moves, width, height, assigned):
+def animate_saved_shots(moves, width, height, assigned, time_scale=1.0):
     goalies = [
         obj for obj in bpy.context.scene.objects
         if obj.type == "ARMATURE" and "goalie" in obj.name.lower()
@@ -1028,10 +1086,10 @@ def animate_saved_shots(moves, width, height, assigned):
         )
         save_end = (
             impact_frame if move.get("outcome", "GOAL") != "SAVE" else end
-        ) + GOALIE_SAVE_END_DELAY_FRAMES
+        ) + round(GOALIE_SAVE_END_DELAY_FRAMES * time_scale)
         save_duration = max(
             1,
-            round(cycle_length * GOALIE_SAVE_DURATION_MULTIPLIER),
+            round(cycle_length * GOALIE_SAVE_DURATION_MULTIPLIER * time_scale),
         )
         start = max(1, save_end - save_duration)
         actual_duration = max(1, save_end - start)
@@ -1108,6 +1166,9 @@ def apply_exercise(render_mode=None, render_directory=None):
     if render_mode not in (None, "top", "perspective", "video"):
         raise ValueError(f"Unknown render mode: {render_mode}")
     rendering = render_mode is not None
+    time_scale = 1.0 / VIDEO_PLAYBACK_SPEED if rendering else 1.0
+    if rendering:
+        stretch_exercise_timeline(exercise, time_scale)
 
     scene = bpy.context.scene
     scene.render.fps = int(exercise.get("fps", scene.render.fps))
@@ -1115,7 +1176,12 @@ def apply_exercise(render_mode=None, render_directory=None):
     coordinate_system = exercise["coordinate_system"]
     width = float(coordinate_system["rink_width_m"])
     height = float(coordinate_system["rink_height_m"])
-    place_goals(exercise.get("goal_placement", "none"), width)
+    place_goals(
+        exercise.get("goal_placement", "none"),
+        width,
+        height,
+        exercise.get("goal_positions", DEFAULT_GOAL_POSITIONS),
+    )
     players = exercise["players"]
     queues = exercise.get("queues", [])
     movements = sorted(exercise.get("movements", []), key=lambda move: (move["start_frame"], move["order"]))
@@ -1238,7 +1304,15 @@ def apply_exercise(render_mode=None, render_directory=None):
         for constraint in obj.constraints:
             if constraint.type == "FOLLOW_PATH" and not getattr(constraint, "target", None):
                 constraint.mute = True
-        motion_action = make_motion_action(obj, player, player_moves, width, height, frame_end)
+        motion_action = make_motion_action(
+            obj,
+            player,
+            player_moves,
+            width,
+            height,
+            frame_end,
+            time_scale,
+        )
         add_nla_action(obj, motion_action, "Sketch Path", "Path - " + player_id, 1, frame_end)
         if player.get("role") == "coach":
             idle_track, idle_strip = find_nla_strip(obj, IDLE_WITH_BALL_TRACK)
@@ -1256,11 +1330,17 @@ def apply_exercise(render_mode=None, render_directory=None):
                     "Idle with ball - " + player_id,
                     1,
                     frame_end,
+                    playback_speed=VIDEO_PLAYBACK_SPEED if rendering else 1.0,
                 )
         for move in player_moves:
             move_start = int(move["start_frame"])
             animation_start = move_start - 1 if move["type"] in ("PASS", "SHOT") else move_start
-            active_run = active_locomotion_move(move, player_moves, animation_start)
+            active_run = active_locomotion_move(
+                move,
+                player_moves,
+                animation_start,
+                time_scale,
+            )
             track_name, source_strip = find_move_nla_strip(
                 obj,
                 move["type"],
@@ -1275,14 +1355,14 @@ def apply_exercise(render_mode=None, render_directory=None):
                     pose_start = max(
                         int(active_run["start_frame"]),
                         min(
-                            move_start - RUN_ACTION_ANTICIPATION_FRAMES,
+                            move_start - round(RUN_ACTION_ANTICIPATION_FRAMES * time_scale),
                             int(active_run["end_frame"]),
                         ),
                     )
                 elif move["type"] == "PASS":
                     pose_start = max(
                         1,
-                        move_start - PASS_STILL_ANTICIPATION_FRAMES,
+                        move_start - round(PASS_STILL_ANTICIPATION_FRAMES * time_scale),
                     )
                 else:
                     pose_start = move_start
@@ -1309,7 +1389,7 @@ def apply_exercise(render_mode=None, render_directory=None):
                         idle_end = pose_start
                         idle_start = max(
                             1,
-                            idle_end - IDLE_WITH_BALL_DURATION_FRAMES,
+                            idle_end - round(IDLE_WITH_BALL_DURATION_FRAMES * time_scale),
                         )
                         add_template_nla_strip(
                             obj,
@@ -1318,6 +1398,7 @@ def apply_exercise(render_mode=None, render_directory=None):
                             "Idle with ball - " + player_id + " - " + str(move["order"]),
                             idle_start,
                             idle_end,
+                            playback_speed=VIDEO_PLAYBACK_SPEED if rendering else 1.0,
                         )
                 add_template_nla_strip(
                     obj,
@@ -1327,6 +1408,7 @@ def apply_exercise(render_mode=None, render_directory=None):
                     pose_start,
                     max(pose_start + 1, pose_end),
                     speed_multiplier=speed_multiplier,
+                    playback_speed=VIDEO_PLAYBACK_SPEED if rendering else 1.0,
                 )
                 if is_shot:
                     _, run_strip = find_move_nla_strip(obj, "RUN")
@@ -1348,6 +1430,7 @@ def apply_exercise(render_mode=None, render_directory=None):
                             "Running after shooting - " + player_id + " - " + str(move["order"]),
                             pose_end,
                             run_end,
+                            playback_speed=VIDEO_PLAYBACK_SPEED if rendering else 1.0,
                         )
                 continue
             add_template_nla_strip(
@@ -1357,11 +1440,17 @@ def apply_exercise(render_mode=None, render_directory=None):
                 move["type"].title() + " - " + player_id,
                 int(move["start_frame"]),
                 int(move["end_frame"]),
+                playback_speed=VIDEO_PLAYBACK_SPEED if rendering else 1.0,
             )
         for move in player_moves:
             move_start = int(move["start_frame"])
             animation_start = move_start - 1 if move["type"] in ("PASS", "SHOT") else move_start
-            active_run = active_locomotion_move(move, player_moves, animation_start)
+            active_run = active_locomotion_move(
+                move,
+                player_moves,
+                animation_start,
+                time_scale,
+            )
             if move["type"] in MOVE_NLA_TRACKS and find_move_nla_strip(
                 obj,
                 move["type"],
@@ -1372,7 +1461,7 @@ def apply_exercise(render_mode=None, render_directory=None):
                     "pose animation skipped."
                 )
 
-    animate_saved_shots(movements, width, height, assigned)
+    animate_saved_shots(movements, width, height, assigned, time_scale)
 
     ball_template = bpy.data.objects.get("Floorball1")
     if ball_template and balls:
@@ -1428,13 +1517,16 @@ def apply_exercise(render_mode=None, render_directory=None):
         if render_mode == "video":
             render_video_cameras(scene, output_directory)
         else:
-            ensure_camera(scene, render_mode, width, height)
-            scene.frame_set(1)
-            scene.render.image_settings.file_format = "PNG"
-            scene.render.filepath = str(
-                output_directory / f"{render_mode}_view.png"
+            camera_name = {
+                "top": "OverviewCamera",
+                "perspective": "ActionCamera",
+            }[render_mode]
+            camera = get_render_camera(camera_name)
+            render_video_camera(
+                scene,
+                camera,
+                output_directory / f"{render_mode}_view.mp4",
             )
-            bpy.ops.render.render(write_still=True)
 
 
 arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []

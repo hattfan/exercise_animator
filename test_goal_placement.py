@@ -1,7 +1,14 @@
 import unittest
 from types import SimpleNamespace
 
-from floorball_sketch import FloorballSketch
+from floorball_sketch import (
+    FloorballSketch,
+    GOAL_SKETCH_DEPTH_SCALE,
+    GOAL_SKETCH_POSITIONS,
+    RINK_HEIGHT_M,
+    RINK_WIDTH_M,
+    STANDARD_GOALKEEPER_POSITIONS,
+)
 
 
 class FakeVariable:
@@ -10,6 +17,23 @@ class FakeVariable:
 
     def get(self):
         return self.value
+
+    def set(self, value):
+        self.value = value
+
+
+class FakeCanvas:
+    def __init__(self):
+        self.rectangles = []
+
+    def create_rectangle(self, *coordinates, **_options):
+        self.rectangles.append(coordinates)
+
+    def create_line(self, *_coordinates, **_options):
+        pass
+
+    def create_oval(self, *_coordinates, **_options):
+        pass
 
 
 class GoalPlacementExportTests(unittest.TestCase):
@@ -35,8 +59,184 @@ class GoalPlacementExportTests(unittest.TestCase):
                 sketch._timed_moves = lambda: []
                 sketch._ball_move_assignments = lambda: {}
 
-                self.assertEqual(sketch._exercise_data()["goal_placement"], value)
+                exercise = sketch._exercise_data()
+                self.assertEqual(exercise["goal_placement"], value)
+                self.assertEqual(
+                    exercise["goal_positions"],
+                    {
+                        side: list(position)
+                        for side, position in GOAL_SKETCH_POSITIONS.items()
+                    },
+                )
 
+
+class GoalSketchPreviewTests(unittest.TestCase):
+    def test_goal_and_goalkeeper_positions_are_vertically_centered(self):
+        self.assertTrue(all(position[1] == 0.5 for position in GOAL_SKETCH_POSITIONS.values()))
+        self.assertTrue(
+            all(position[1] == 0.5 for position in STANDARD_GOALKEEPER_POSITIONS.values())
+        )
+
+    def test_canvas_scale_factor_tracks_a_resized_rink(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._zoomed_canvas_rect = lambda: (0, 0, 700, 350)
+
+        self.assertEqual(sketch._canvas_scale_factor(), 1.0)
+
+        sketch._zoomed_canvas_rect = lambda: (0, 0, 1400, 700)
+        self.assertEqual(sketch._canvas_scale_factor(), 2.0)
+
+    def test_goal_selection_draws_the_matching_markers_on_the_rink(self):
+        for label, expected_sides in (
+            ("None", ()),
+            ("2 goals (standard)", ("left", "right")),
+            ("Left goal", ("left",)),
+            ("Right goal", ("right",)),
+        ):
+            with self.subTest(label=label):
+                sketch = FloorballSketch.__new__(FloorballSketch)
+                sketch.goal_placement_var = FakeVariable(label)
+                sketch.canvas = FakeCanvas()
+                sketch._to_canvas = lambda point: (point[0] * 1000, 500 - point[1] * 500)
+
+                sketch._draw_goal_markers((0, 0, 1000, 500))
+
+                centers = [
+                    (
+                        (rectangle[0] + rectangle[2]) / 2,
+                        (rectangle[1] + rectangle[3]) / 2,
+                    )
+                    for rectangle in sketch.canvas.rectangles
+                ]
+                expected_centers = [
+                    (
+                        position[0] * 1000,
+                        500 - position[1] * 500,
+                    )
+                    for position in (
+                        GOAL_SKETCH_POSITIONS[side] for side in expected_sides
+                    )
+                ]
+                self.assertEqual(centers, expected_centers)
+
+    def test_goal_marker_dimensions_scale_with_the_rink(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.goal_placement_var = FakeVariable("2 goals (standard)")
+        sketch.canvas = FakeCanvas()
+        dimensions = [700, 350]
+        sketch._to_canvas = lambda point: (
+            point[0] * dimensions[0],
+            dimensions[1] - point[1] * dimensions[1],
+        )
+
+        sketch._draw_goal_markers((0, 0, *dimensions))
+        small_size = (
+            sketch.canvas.rectangles[0][2] - sketch.canvas.rectangles[0][0],
+            sketch.canvas.rectangles[0][3] - sketch.canvas.rectangles[0][1],
+        )
+
+        dimensions[:] = [1400, 700]
+        sketch.canvas.rectangles.clear()
+        sketch._draw_goal_markers((0, 0, *dimensions))
+        large_size = (
+            sketch.canvas.rectangles[0][2] - sketch.canvas.rectangles[0][0],
+            sketch.canvas.rectangles[0][3] - sketch.canvas.rectangles[0][1],
+        )
+
+        self.assertAlmostEqual(large_size[0], small_size[0] * 2)
+        self.assertAlmostEqual(large_size[1], small_size[1] * 2)
+
+    def test_goal_markers_have_reduced_depth_and_full_vertical_span(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.goal_placement_var = FakeVariable("2 goals (standard)")
+        sketch.canvas = FakeCanvas()
+        sketch._to_canvas = lambda point: (point[0] * 1000, 500 - point[1] * 500)
+
+        sketch._draw_goal_markers((0, 0, 1000, 500))
+
+        goal_depth = sketch.canvas.rectangles[0][2] - sketch.canvas.rectangles[0][0]
+        goal_width = sketch.canvas.rectangles[0][3] - sketch.canvas.rectangles[0][1]
+        self.assertAlmostEqual(
+            goal_depth,
+            1000 * 1.15 * GOAL_SKETCH_DEPTH_SCALE / RINK_WIDTH_M,
+        )
+        self.assertAlmostEqual(
+            goal_width,
+            500 * 1.6 / RINK_HEIGHT_M,
+        )
+        self.assertLess(goal_depth, 1000 * 1.15 / RINK_WIDTH_M)
+
+
+class StandardGoalkeeperPlacementTests(unittest.TestCase):
+    def make_sketch(self, players=None):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.players = players or []
+        sketch.next_goalkeeper = {"R": 1, "B": 1}
+        sketch.undo_stack = []
+        sketch.current_stroke = []
+        sketch.status_var = FakeVariable("")
+        sketch._current_frame = lambda: 24
+        sketch._record_undo = lambda: sketch.undo_stack.append("undo")
+        sketch._update_mode_buttons = lambda: None
+        sketch._refresh_players = lambda: None
+        sketch._draw = lambda: None
+        return sketch
+
+    def test_action_adds_both_goalkeepers_at_standard_positions(self):
+        sketch = self.make_sketch()
+
+        sketch._place_standard_goalkeepers()
+
+        self.assertEqual(len(sketch.players), 2)
+        self.assertEqual(
+            {
+                player["team"]: (
+                    player["x"],
+                    player["y"],
+                    player["facing_degrees"],
+                )
+                for player in sketch.players
+            },
+            STANDARD_GOALKEEPER_POSITIONS,
+        )
+        self.assertEqual(
+            {player["id"] for player in sketch.players},
+            {"RGK1", "BGK1"},
+        )
+        self.assertTrue(all(player["role"] == "goalkeeper" for player in sketch.players))
+        self.assertTrue(
+            all(player["keyframes"] == [
+                {"frame": 24, "x": position[0], "y": position[1]}
+            ] for player, position in (
+                (player, STANDARD_GOALKEEPER_POSITIONS[player["team"]])
+                for player in sketch.players
+            ))
+        )
+        self.assertEqual(sketch.undo_stack, ["undo"])
+
+    def test_action_repositions_existing_goalkeeper_and_adds_missing_team(self):
+        red_position = STANDARD_GOALKEEPER_POSITIONS["R"]
+        red_goalkeeper = {
+            "id": "RGK1",
+            "team": "R",
+            "number": 1,
+            "role": "goalkeeper",
+            "x": 0.4,
+            "y": 0.4,
+            "facing_degrees": 90.0,
+            "keyframes": [{"frame": 1, "x": 0.4, "y": 0.4}],
+        }
+        sketch = self.make_sketch([red_goalkeeper])
+
+        sketch._place_standard_goalkeepers()
+
+        self.assertEqual((red_goalkeeper["x"], red_goalkeeper["y"]), red_position[:2])
+        self.assertEqual(
+            red_goalkeeper["keyframes"][-1],
+            {"frame": 24, "x": red_position[0], "y": red_position[1]},
+        )
+        self.assertEqual(len(sketch.players), 2)
+        self.assertEqual(sketch.players[1]["id"], "BGK1")
 
 if __name__ == "__main__":
     unittest.main()

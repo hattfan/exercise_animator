@@ -1,5 +1,11 @@
 # exercise_animator
 
+## Restarting the GUI after code changes
+
+The Python GUI does not reload code automatically. Restart it after every code
+change before testing; when a code change is made, remind the user if a restart
+is needed.
+
 ## Timeline editing
 
 The timeline groups movements into player lanes and a ball lane. Hatched regions
@@ -38,11 +44,27 @@ Render / export panel and open this file to restore the setup without redrawing.
 ## Rendering and exercise video
 
 Install the video dependency with `python -m pip install -r requirements.txt`.
-The right panel can render a top-view PNG or a perspective-view PNG. To create
-a video, enter an exercise name and optionally choose an intro voice-over, a
-voice-over for the exercise, and music. `music.mp3` beside the app is selected
-by default when present. The app renders `OverviewCamera` and `ActionCamera`
-separately, then combines them after a four-second-or-longer logo/title intro.
+The **Render top view (MP4)** and **Render perspective view (MP4)** buttons
+render `OverviewCamera` and `ActionCamera`, respectively, at 24 fps and 70%
+playback speed using a longer, denser frame sequence. To create a complete
+exercise video, enter an exercise name and optionally choose an intro
+voice-over, a voice-over for the exercise, and music. `music.mp3` beside the app
+is selected by default when present. The app renders `OverviewCamera` and
+`ActionCamera` separately at 24 fps and 70% playback speed, then combines them
+after a four-second-or-longer logo/title intro. Audio remains at its original speed.
 Music starts when the exercise voice-over ends and fills the remainder. The
 final MP4 uses the exercise name and is saved with the camera clips in a
 timestamped folder under `renders/`.
+
+## Local AI movement suggestions
+
+Install Ollama and download the default model once:
+
+```powershell
+ollama pull qwen3:8b
+```
+
+Keep Ollama running, open the sketch app, and choose **Create from prompt** in
+the **Exercise data** panel. Suggestions are generated locally through
+`http://127.0.0.1:11434`; review them in the dialog before adding them to the
+timeline. No cloud model or API token is used.

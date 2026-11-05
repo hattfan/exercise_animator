@@ -6,3 +6,7 @@
 # Large scene assets
 FloorballScene.fbx
 floorball_exercise.json
+
+# Generated render output and Python bytecode
+renders/
+__pycache__/

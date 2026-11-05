@@ -12,10 +12,18 @@ from tkinter import filedialog, messagebox, ttk
 
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 
+from local_ai import (
+    DEFAULT_OLLAMA_MODEL,
+    build_movement_plan,
+    request_movement_suggestion,
+)
+
 
 APP_TITLE = "Floorball Exercise Sketch"
 RINK_WIDTH_M = 29.77
 RINK_HEIGHT_M = 14.95
+CANVAS_REFERENCE_WIDTH = 700.0
+CANVAS_REFERENCE_HEIGHT = 350.0
 FRAME_RATE = 24
 FULL_RINK_RUN_SECONDS = 8
 MOVEMENT_TIME_MULTIPLIER = 1.5
@@ -39,6 +47,12 @@ GOAL_PLACEMENT_LABELS = {
     "Right goal": "right",
 }
 GOAL_PLACEMENT_VALUES = {value: label for label, value in GOAL_PLACEMENT_LABELS.items()}
+GOAL_SKETCH_POSITIONS = {"left": (0.1, 0.5), "right": (0.9, 0.5)}
+GOAL_SKETCH_DEPTH_SCALE = 0.5
+STANDARD_GOALKEEPER_POSITIONS = {
+    "R": (0.13, 0.5, 0.0),
+    "B": (0.87, 0.5, 180.0),
+}
 
 
 def _create_video_intro(output_path, exercise_name):
@@ -493,12 +507,21 @@ class FloorballSketch:
             activeforeground="#ffffff",
         )
         self.goalkeeper_menu.add_command(
-            label="Red team goalkeeper",
+            label="Red goalkeeper (place manually)",
             command=lambda: self._set_mode("add_GKR"),
         )
         self.goalkeeper_menu.add_command(
-            label="Blue team goalkeeper",
+            label="Blue goalkeeper (place manually)",
             command=lambda: self._set_mode("add_GKB"),
+        )
+        self.goalkeeper_menu.add_separator()
+        self.goalkeeper_menu.add_command(
+            label="2 goalkeepers (standard positions)",
+            command=self._place_standard_goalkeepers,
+        )
+        self.goalkeeper_menu.add_command(
+            label="Red and blue (standard positions)",
+            command=self._place_standard_goalkeepers,
         )
         for button_mode, button in self.mode_buttons.items():
             if button_mode not in ("add_QR", "add_QB"):
@@ -544,12 +567,21 @@ class FloorballSketch:
             button.pack(side="left", padx=3)
             self.mode_buttons[mode] = button
         ttk.Label(queue_toolbar, text="Goals:").pack(side="left", padx=(12, 3))
-        ttk.Combobox(
+        goal_placement_combo = ttk.Combobox(
             queue_toolbar,
             textvariable=self.goal_placement_var,
             values=tuple(GOAL_PLACEMENT_LABELS),
             state="readonly",
             width=19,
+        )
+        goal_placement_combo.pack(side="left", padx=3)
+        goal_placement_combo.bind("<<ComboboxSelected>>", lambda _event: self._draw())
+        ttk.Label(queue_toolbar, text="Goalkeepers:").pack(side="left", padx=(12, 3))
+        ttk.Button(
+            queue_toolbar,
+            text="Standard positions",
+            style="Tool.TButton",
+            command=self._place_standard_goalkeepers,
         ).pack(side="left", padx=3)
         ttk.Label(queue_toolbar, text="View zoom:").pack(side="left", padx=(12, 3))
         ttk.Button(
@@ -587,7 +619,7 @@ class FloorballSketch:
         ttk.Label(timeline, text="Frame:").pack(side="left")
         ttk.Spinbox(timeline, from_=1, to=9999, textvariable=self.frame_var, width=7).pack(side="left", padx=4)
         self.timeline_scale = ttk.Scale(timeline, from_=1, to=250, command=self._scale_frame_changed)
-        self.timeline_scale.pack(side="left", fill="x", expand=True, padx=8)
+        self.        timeline_scale.pack(side="left", fill="x", expand=True, padx=8)
         ttk.Label(
             timeline,
             text="Drag players or queues to reposition; press Space to play/pause.",
@@ -630,6 +662,12 @@ class FloorballSketch:
         self.player_buttons_canvas.pack(fill="x", pady=(2, 6))
         self.player_buttons_canvas.bind("<Button-1>", self._player_button_clicked)
         self.player_buttons_canvas.bind("<Configure>", lambda _event: self._draw_player_buttons())
+        ttk.Button(
+            player_controls,
+            text="Remove selected",
+            style="Danger.TButton",
+            command=self._delete_selected_player,
+        ).pack(fill="x", pady=(0, 6))
         ttk.Label(player_controls, text="Receiver (click to pass)").pack(anchor="w")
         self.receiver_buttons_canvas = tk.Canvas(
             player_controls, width=120, height=36, background="#20242b", highlightthickness=0
@@ -663,13 +701,13 @@ class FloorballSketch:
         view_panel.pack(fill="x", pady=(0, 6))
         ttk.Button(
             view_panel,
-            text="Render top view",
+            text="Render top view (MP4)",
             style="Tool.TButton",
             command=lambda: self._launch_blender(render_mode="top"),
         ).pack(fill="x", pady=2)
         ttk.Button(
             view_panel,
-            text="Render perspective view",
+            text="Render perspective view (MP4)",
             style="Tool.TButton",
             command=lambda: self._launch_blender(render_mode="perspective"),
         ).pack(fill="x", pady=2)
@@ -691,6 +729,12 @@ class FloorballSketch:
 
         export_panel = ttk.LabelFrame(render_panel, text="Exercise data", padding=6)
         export_panel.pack(fill="x")
+        ttk.Button(
+            export_panel,
+            text="Create from prompt",
+            style="Primary.TButton",
+            command=self._show_ai_prompt_dialog,
+        ).pack(fill="x", pady=2)
         ttk.Button(
             export_panel,
             text="Open in Blender",
@@ -843,6 +887,258 @@ class FloorballSketch:
         )
         if path:
             variable.set(path)
+
+    def _show_ai_prompt_dialog(self):
+        if not self.players:
+            messagebox.showwarning(
+                APP_TITLE,
+                "Place at least one player before creating movements from a prompt.",
+                parent=self.root,
+            )
+            return
+
+        window = tk.Toplevel(self.root)
+        window.title("Create movements from a prompt")
+        window.geometry("720x640")
+        window.minsize(580, 480)
+        window.transient(self.root)
+        window.grab_set()
+
+        content = ttk.Frame(window, padding=12)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text=f"Local model: {DEFAULT_OLLAMA_MODEL} (Ollama)",
+        ).pack(anchor="w")
+        ttk.Label(
+            content,
+            text="Describe the drill. The AI suggestion is shown for review before it is added.",
+        ).pack(anchor="w", pady=(2, 8))
+        prompt_text = tk.Text(
+            content,
+            height=5,
+            wrap="word",
+            background="#303640",
+            foreground="#f2f4f8",
+            insertbackground="#f2f4f8",
+        )
+        prompt_text.pack(fill="x")
+        ttk.Label(
+            content,
+            text="Example: R1 passes to B1, who runs forward and shoots.",
+        ).pack(anchor="w", pady=(3, 10))
+        preview = tk.Text(
+            content,
+            wrap="word",
+            state="disabled",
+            background="#303640",
+            foreground="#f2f4f8",
+            insertbackground="#f2f4f8",
+        )
+        preview.pack(fill="both", expand=True)
+        status_var = tk.StringVar(value="The suggestion runs locally on this computer.")
+        ttk.Label(content, textvariable=status_var, wraplength=680).pack(anchor="w", pady=(8, 4))
+
+        result = {"moves": None}
+        buttons = ttk.Frame(content)
+        buttons.pack(fill="x")
+        generate_button = ttk.Button(
+            buttons,
+            text="Generate suggestion",
+            style="Primary.TButton",
+        )
+        generate_button.pack(side="left")
+        add_button = ttk.Button(
+            buttons,
+            text="Add to timeline",
+            style="Tool.TButton",
+            state="disabled",
+        )
+        add_button.pack(side="right", padx=(4, 0))
+        ttk.Button(
+            buttons,
+            text="Close",
+            style="Tool.TButton",
+            command=window.destroy,
+        ).pack(side="right")
+
+        def set_preview(text):
+            preview.configure(state="normal")
+            preview.delete("1.0", "end")
+            preview.insert("1.0", text)
+            preview.configure(state="disabled")
+
+        def add_suggestion():
+            moves = result["moves"]
+            if not moves:
+                return
+            self._record_undo()
+            self.moves.extend(moves)
+            self.order_var.set(max(move["order"] for move in self.moves) + 1)
+            self.selected_timeline_move = moves[-1]
+            self.selected_timeline_moves = [moves[-1]]
+            self.frame_var.set(moves[0]["start_frame"])
+            self._frame_changed()
+            assignments = self._ball_move_assignments()
+            missing_ball = [
+                move for move in moves
+                if move["type"] in ("DRIBBLE", "PASS", "SHOT")
+                and move["order"] not in assignments
+            ]
+            if missing_ball:
+                status = (
+                    f"Added {len(moves)} AI-suggested movements. "
+                    f"Assign a ball for {len(missing_ball)} ball action(s) before rendering."
+                )
+            else:
+                status = f"Added {len(moves)} AI-suggested movements to the timeline."
+            self.status_var.set(status)
+            window.destroy()
+
+        def show_suggestion(suggestion, start_frame, first_order, starting_positions):
+            if not window.winfo_exists():
+                return
+            try:
+                moves = build_movement_plan(
+                    suggestion,
+                    self.players,
+                    starting_positions,
+                    start_frame,
+                    first_order,
+                    self._movement_duration_frames,
+                )
+            except (TypeError, ValueError) as error:
+                status_var.set(f"Could not use the AI suggestion: {error}")
+                set_preview("No movements were added.")
+                prompt_text.configure(state="normal")
+                generate_button.configure(state="normal")
+                return
+
+            lines = [
+                f"These {len(moves)} movements will be appended sequentially "
+                f"starting at frame {moves[0]['start_frame']}:",
+                "",
+            ]
+            for move in moves:
+                action = move["type"].replace("_", " ").title()
+                participants = move["player"]
+                if move["type"] == "PASS":
+                    participants += f" to {move['receiver']}"
+                route = " -> ".join(
+                    f"({point[0]:.2f}, {point[1]:.2f})"
+                    for point in move["points"]
+                )
+                line = (
+                    f"{move['order']}. {action} - {participants}: "
+                    f"{route}; frames {move['start_frame']}-{move['end_frame']}"
+                )
+                if move["type"] == "SHOT":
+                    line += " (Saved)" if move["outcome"] == "SAVE" else " (Goal)"
+                lines.append(line)
+            set_preview("\n".join(lines))
+            result["moves"] = moves
+            add_button.configure(state="normal")
+            prompt_text.configure(state="normal")
+            generate_button.configure(state="normal")
+            status_var.set("Review the proposed movements, then choose Add to timeline.")
+
+        def generate_suggestion():
+            prompt = prompt_text.get("1.0", "end").strip()
+            if not prompt:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Describe the exercise you want to create.",
+                    parent=window,
+                )
+                return
+
+            result["moves"] = None
+            add_button.configure(state="disabled")
+            generate_button.configure(state="disabled")
+            prompt_text.configure(state="disabled")
+            status_var.set(f"Waiting for {DEFAULT_OLLAMA_MODEL}...")
+            set_preview("Generating a suggestion. The first request may take a little while.")
+
+            start_frame = max(
+                self._current_frame(),
+                max((int(move["end_frame"]) for move in self.moves), default=0) + 1,
+            )
+            starting_positions = {
+                player["id"]: self._preview_position(player, start_frame)
+                for player in self.players
+            }
+            ball_owners = {ball["player"] for ball in self.balls}
+            player_context = [
+                {
+                    "id": player["id"],
+                    "team": player.get("team"),
+                    "role": player.get("role", "player"),
+                    "position": list(starting_positions[player["id"]]),
+                    "has_assigned_ball": player["id"] in ball_owners,
+                }
+                for player in self.players
+            ]
+            existing_movements = [
+                {
+                    "type": move["type"],
+                    "player": move["player"],
+                    "receiver": move.get("receiver"),
+                    "start_frame": int(move["start_frame"]),
+                    "end_frame": int(move["end_frame"]),
+                }
+                for move in self._timed_moves()[-40:]
+            ]
+            first_order = max((int(move["order"]) for move in self.moves), default=0) + 1
+            goal_placement = GOAL_PLACEMENT_LABELS[self.goal_placement_var.get()]
+
+            def request_suggestion():
+                try:
+                    suggestion = request_movement_suggestion(
+                        prompt,
+                        player_context,
+                        existing_movements,
+                        goal_placement,
+                    )
+                except (OSError, TimeoutError, TypeError, ValueError) as error:
+                    self.root.after(
+                        0,
+                        lambda error=error: show_error(error),
+                    )
+                    return
+                self.root.after(
+                    0,
+                    lambda: show_suggestion(
+                        suggestion,
+                        start_frame,
+                        first_order,
+                        starting_positions,
+                    ),
+                )
+
+            threading.Thread(target=request_suggestion, daemon=True).start()
+
+        def invalidate_suggestion(_event=None):
+            prompt_text.edit_modified(False)
+            if result["moves"] is not None:
+                result["moves"] = None
+                add_button.configure(state="disabled")
+                set_preview("Prompt changed. Generate a new suggestion to review it.")
+                status_var.set("Prompt changed. Generate a new suggestion to add movements.")
+
+        def show_error(error):
+            if not window.winfo_exists():
+                return
+            status_var.set(f"AI request failed: {error}")
+            set_preview(
+                f"Make sure Ollama is running and install the model with "
+                f"`ollama pull {DEFAULT_OLLAMA_MODEL}`."
+            )
+            prompt_text.configure(state="normal")
+            generate_button.configure(state="normal")
+
+        generate_button.configure(command=generate_suggestion)
+        add_button.configure(command=add_suggestion)
+        prompt_text.bind("<<Modified>>", invalidate_suggestion)
 
     def _bind_canvas(self):
         self.canvas.bind("<Configure>", lambda _event: self._draw())
@@ -1006,6 +1302,66 @@ class FloorballSketch:
         button = self.mode_buttons["add_GK"]
         self.goalkeeper_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
 
+    def _place_standard_goalkeepers(self):
+        existing = {
+            team: [
+                player for player in self.players
+                if player.get("role") == "goalkeeper" and player["team"] == team
+            ]
+            for team in STANDARD_GOALKEEPER_POSITIONS
+        }
+        if any(len(players) > 1 for players in existing.values()):
+            self.status_var.set(
+                "There can only be one goalkeeper per team to place both at standard positions."
+            )
+            return
+
+        self._record_undo()
+        frame = self._current_frame()
+        for team, (x, y, facing_degrees) in STANDARD_GOALKEEPER_POSITIONS.items():
+            goalkeepers = existing[team]
+            if goalkeepers:
+                player = goalkeepers[0]
+            else:
+                number = self.next_goalkeeper[team]
+                while any(
+                    player["id"] == f"{team}GK{number}"
+                    for player in self.players
+                ):
+                    number += 1
+                self.next_goalkeeper[team] = number + 1
+                player = {
+                    "id": f"{team}GK{number}",
+                    "team": team,
+                    "number": number,
+                    "role": "goalkeeper",
+                    "facing_degrees": facing_degrees,
+                    "keyframes": [],
+                }
+                self.players.append(player)
+
+            player["x"], player["y"] = x, y
+            player["facing_degrees"] = facing_degrees
+            keyframes = player.setdefault("keyframes", [])
+            keyframe = next(
+                (item for item in keyframes if item["frame"] == frame),
+                None,
+            )
+            if keyframe is None:
+                keyframe = {"frame": frame}
+                keyframes.append(keyframe)
+            keyframe["x"], keyframe["y"] = x, y
+            keyframes.sort(key=lambda item: item["frame"])
+
+        self.mode = "select"
+        self._placing_player = None
+        self._placement_start = None
+        self.current_stroke.clear()
+        self._update_mode_buttons()
+        self._refresh_players()
+        self._draw()
+        self.status_var.set("Both goalkeepers placed at their standard positions.")
+
     def _update_mode_buttons(self):
         for button_mode, button in self.mode_buttons.items():
             selected = (
@@ -1038,6 +1394,15 @@ class FloorballSketch:
             center_y - half_height,
             center_x + half_width,
             center_y + half_height,
+        )
+
+    def _canvas_scale_factor(self, rink_rect=None):
+        if rink_rect is None:
+            rink_rect = self._zoomed_canvas_rect()
+        left, top, right, bottom = rink_rect
+        return min(
+            (right - left) / CANVAS_REFERENCE_WIDTH,
+            (bottom - top) / CANVAS_REFERENCE_HEIGHT,
         )
 
     def _set_view_zoom(self, zoom):
@@ -1074,6 +1439,69 @@ class FloorballSketch:
             (base[0] - half_width * perpendicular[0], base[1] - half_width * perpendicular[1]),
         )
 
+    def _draw_goal_markers(self, rink_rect):
+        placement = GOAL_PLACEMENT_LABELS[self.goal_placement_var.get()]
+        sides = (
+            ("left", "right") if placement == "both"
+            else (placement,) if placement in GOAL_SKETCH_POSITIONS
+            else ()
+        )
+        left, top, right, bottom = rink_rect
+        scale = self._canvas_scale_factor(rink_rect)
+        goal_depth = max(
+            10 * scale,
+            (right - left) * 1.15 * GOAL_SKETCH_DEPTH_SCALE / RINK_WIDTH_M,
+        )
+        goal_width = max(
+            28 * scale,
+            (bottom - top) * 1.6 / RINK_HEIGHT_M,
+        )
+        for side in sides:
+            center_x, center_y = self._to_canvas(GOAL_SKETCH_POSITIONS[side])
+            x1, x2 = center_x - goal_depth / 2, center_x + goal_depth / 2
+            y1, y2 = center_y - goal_width / 2, center_y + goal_width / 2
+            self.canvas.create_rectangle(
+                x1,
+                y1,
+                x2,
+                y2,
+                fill="#263544",
+                outline="#f2f4f8",
+                width=max(1, round(scale)),
+            )
+            for fraction in (1 / 3, 2 / 3):
+                net_x = x1 + goal_depth * fraction
+                net_y = y1 + goal_width * fraction
+                dash = tuple(max(1, round(2 * scale)) for _ in range(2))
+                self.canvas.create_line(
+                    net_x, y1, net_x, y2, fill="#8293a2", dash=dash,
+                    width=max(1, round(scale)),
+                )
+                self.canvas.create_line(
+                    x1, net_y, x2, net_y, fill="#8293a2", dash=dash,
+                    width=max(1, round(scale)),
+                )
+            opening_x = x2 if side == "left" else x1
+            self.canvas.create_line(
+                opening_x,
+                y1,
+                opening_x,
+                y2,
+                fill="#ff5555",
+                width=max(1, round(2 * scale)),
+            )
+            post_radius = max(3 * scale, goal_width * 0.06)
+            for post_y in (y1, y2):
+                self.canvas.create_oval(
+                    opening_x - post_radius,
+                    post_y - post_radius,
+                    opening_x + post_radius,
+                    post_y + post_radius,
+                    fill="#ff5555",
+                    outline="#ffffff",
+                    width=max(1, round(scale)),
+                )
+
     def _draw(self):
         if not hasattr(self, "canvas"):
             return
@@ -1084,44 +1512,70 @@ class FloorballSketch:
             resized = self.background_source.resize(image_size, Image.Resampling.LANCZOS)
             self.background_photo = ImageTk.PhotoImage(resized)
             self.background_size = image_size
+        scale = self._canvas_scale_factor((left, top, right, bottom))
+        thin_line = max(1, round(scale))
+        normal_line = max(1, round(2 * scale))
+        bold_line = max(1, round(3 * scale))
+        arrow_shape = tuple(max(1, round(value * scale)) for value in (5, 6, 2))
+        movement_arrow_shape = tuple(
+            max(1, round(value * scale)) for value in (12, 14, 5)
+        )
+        movement_dash = tuple(max(1, round(value * scale)) for value in (5, 4))
         self.canvas.create_image(left, top, anchor="nw", image=self.background_photo)
+        self._draw_goal_markers((left, top, right, bottom))
 
         for player in self.players:
             if not player.get("show_paths", True):
                 continue
             x, y = self._to_canvas((player["x"], player["y"]))
-            radius = 14
+            radius = 14 * scale
             facing = math.radians(player.get("facing_degrees", 0.0))
-            start = (x + (radius + 2) * math.cos(facing), y - (radius + 2) * math.sin(facing))
-            end = (x + (radius + 16) * math.cos(facing), y - (radius + 16) * math.sin(facing))
+            start = (
+                x + (radius + 2 * scale) * math.cos(facing),
+                y - (radius + 2 * scale) * math.sin(facing),
+            )
+            end = (
+                x + (radius + 16 * scale) * math.cos(facing),
+                y - (radius + 16 * scale) * math.sin(facing),
+            )
             self.canvas.create_line(
-                *start, *end, fill="white", width=2, arrow=tk.LAST,
-                arrowshape=(5, 6, 2),
+                *start, *end, fill="white", width=normal_line, arrow=tk.LAST,
+                arrowshape=arrow_shape,
             )
         for queue in self.queues:
             x, y = self._to_canvas((queue["x"], queue["y"]))
             facing = math.radians(queue.get("facing_degrees", 0.0))
             dx, dy = math.cos(facing), -math.sin(facing)
             self.canvas.create_line(
-                x + 34 * dx, y + 34 * dy, x + 50 * dx, y + 50 * dy,
-                fill="white", width=2, arrow=tk.LAST, arrowshape=(5, 6, 2),
+                x + 34 * QUEUE_ICON_SCALE * scale * dx,
+                y + 34 * QUEUE_ICON_SCALE * scale * dy,
+                x + 50 * QUEUE_ICON_SCALE * scale * dx,
+                y + 50 * QUEUE_ICON_SCALE * scale * dy,
+                fill="white", width=normal_line, arrow=tk.LAST, arrowshape=arrow_shape,
             )
         for item in self.equipment:
             x, y = self._to_canvas((item["x"], item["y"]))
             if item["type"] == "CONE":
                 self.canvas.create_polygon(
-                    x, y - 10, x - 8, y + 8, x + 8, y + 8,
-                    fill="#ff8c32", outline="white", width=1,
+                    x, y - 10 * scale, x - 8 * scale, y + 8 * scale,
+                    x + 8 * scale, y + 8 * scale,
+                    fill="#ff8c32", outline="white", width=thin_line,
                 )
                 self.canvas.create_oval(
-                    x - 8, y + 5, x + 8, y + 9,
-                    fill="#f3f4f6", outline="#d5d9df",
+                    x - 8 * scale, y + 5 * scale,
+                    x + 8 * scale, y + 9 * scale,
+                    fill="#f3f4f6", outline="#d5d9df", width=thin_line,
                 )
             elif item["type"] == "BALL":
-                self._draw_floorball_icon(self.canvas, x, y)
+                self._draw_floorball_icon(self.canvas, x, y, radius=6 * scale)
             else:
                 for dx, dy in ((-7, 4), (7, 4), (0, -7)):
-                    self._draw_floorball_icon(self.canvas, x + dx, y + dy, radius=5)
+                    self._draw_floorball_icon(
+                        self.canvas,
+                        x + dx * scale,
+                        y + dy * scale,
+                        radius=5 * scale,
+                    )
 
         frame = self._current_frame()
         players_by_id = {item["id"]: item for item in self.players}
@@ -1142,34 +1596,41 @@ class FloorballSketch:
                 if is_shot:
                     points = [points[0], points[-1]]
                 color = "#f0529c" if is_shot else self._player_color(move["player"])
-                dash = (5, 4) if move["type"] == "PASS" else None
+                dash = movement_dash if move["type"] == "PASS" else None
                 flat = [coordinate for point in points for coordinate in point]
                 active = move["start_frame"] <= frame <= move["end_frame"]
-                width = 4 if active else 2
+                width = max(1, round((4 if active else 2) * scale))
                 if is_shot or is_dribble:
                     self.canvas.create_line(
                         *flat, fill=color, width=width,
-                        dash=(5, 4) if is_shot else None,
+                        dash=movement_dash if is_shot else None,
                     )
                     arrow_points = (
                         points[-2:]
                         if is_dribble else points
                     )
-                    arrowhead = self._shot_arrowhead(*arrow_points)
+                    arrowhead = self._shot_arrowhead(
+                        *arrow_points, length=14 * scale, half_width=6 * scale
+                    )
                     if arrowhead:
                         for wing in arrowhead:
                             self.canvas.create_line(
                                 *wing, *arrow_points[-1], fill=color, width=width,
-                                dash=(5, 4) if is_shot else None,
+                                dash=movement_dash if is_shot else None,
                             )
                 else:
                     self.canvas.create_line(*flat, fill=color, width=width, dash=dash, arrow=tk.LAST,
-                                            arrowshape=(12, 14, 5))
+                                            arrowshape=movement_arrow_shape)
                 if self.show_movement_numbers_var.get():
                     mx, my = points[len(points) // 2]
-                    self.canvas.create_oval(mx - 11, my - 11, mx + 11, my + 11, fill="white", outline=color)
+                    number_radius = 11 * scale
+                    self.canvas.create_oval(
+                        mx - number_radius, my - number_radius,
+                        mx + number_radius, my + number_radius,
+                        fill="white", outline=color, width=thin_line,
+                    )
                     self.canvas.create_text(mx, my, text=str(move["order"]), fill=color,
-                                            font=("Segoe UI", 9, "bold"))
+                                            font=("Segoe UI", max(6, round(9 * scale)), "bold"))
 
         selected_player = players_by_id.get(self.selected_player)
         if len(self.current_stroke) > 1 and (
@@ -1184,30 +1645,46 @@ class FloorballSketch:
                 points = [points[0], points[-1]]
                 color = "#f0529c"
                 self.canvas.create_line(
-                    *points[0], *points[-1], fill=color, width=3, dash=(5, 4)
+                    *points[0], *points[-1], fill=color, width=bold_line,
+                    dash=movement_dash,
                 )
-                arrowhead = self._shot_arrowhead(*points)
+                arrowhead = self._shot_arrowhead(
+                    *points, length=14 * scale, half_width=6 * scale
+                )
                 if arrowhead:
                     for wing in arrowhead:
                         self.canvas.create_line(
-                            *wing, *points[-1], fill=color, width=3, dash=(5, 4)
+                            *wing, *points[-1], fill=color, width=bold_line,
+                            dash=movement_dash,
                         )
             elif self.current_move_type.get() == "DRIBBLE":
                 flat = [coordinate for point in points for coordinate in point]
                 color = self._player_color(self.selected_player)
-                self.canvas.create_line(*flat, fill=color, width=3)
+                self.canvas.create_line(*flat, fill=color, width=bold_line)
                 arrow_points = points[-2:]
-                arrowhead = self._shot_arrowhead(*arrow_points)
+                arrowhead = self._shot_arrowhead(
+                    *arrow_points, length=14 * scale, half_width=6 * scale
+                )
                 if arrowhead:
                     for wing in arrowhead:
-                        self.canvas.create_line(*wing, *arrow_points[-1], fill=color, width=3)
+                        self.canvas.create_line(
+                            *wing, *arrow_points[-1], fill=color, width=bold_line
+                        )
             else:
                 flat = [coordinate for point in points for coordinate in point]
-                self.canvas.create_line(*flat, fill=self._player_color(self.selected_player), width=3, arrow=tk.LAST,
-                                        arrowshape=(12, 14, 5))
+                self.canvas.create_line(
+                    *flat, fill=self._player_color(self.selected_player),
+                    width=bold_line, arrow=tk.LAST, arrowshape=movement_arrow_shape,
+                )
 
-        self.canvas.create_text(left + 8, top + 8, anchor="nw", text=f"Frame {self._current_frame()}",
-                                fill="#102a36", font=("Segoe UI", 10, "bold"))
+        self.canvas.create_text(
+            left + 8 * scale,
+            top + 8 * scale,
+            anchor="nw",
+            text=f"Frame {self._current_frame()}",
+            fill="#102a36",
+            font=("Segoe UI", max(6, round(10 * scale)), "bold"),
+        )
         for player in self.players:
             x, y = self._to_canvas((player["x"], player["y"]))
             color = (
@@ -1215,35 +1692,40 @@ class FloorballSketch:
                 else "#c43232" if player["team"] == "R"
                 else "#2463ae"
             )
-            radius = 14
+            radius = 14 * scale
             outline = "#fff15a" if player["id"] == self.selected_player else "white"
             if player.get("role") == "goalkeeper":
                 self._draw_goalkeeper_icon(
-                    self.canvas, x, y, radius, color, outline, 3, ("Segoe UI", 8, "bold")
+                    self.canvas, x, y, radius, color, outline, bold_line,
+                    ("Segoe UI", max(6, round(8 * scale)), "bold"),
                 )
             elif player.get("role") == "coach":
                 self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                        fill=color, outline=outline, width=3)
+                                        fill=color, outline=outline, width=bold_line)
                 self.canvas.create_text(x, y, text=player["id"], fill="white",
-                                        font=("Segoe UI", 8, "bold"))
+                                        font=("Segoe UI", max(6, round(8 * scale)), "bold"))
             else:
                 self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
-                                        fill=color, outline=outline, width=3)
+                                        fill=color, outline=outline, width=bold_line)
                 self.canvas.create_text(x, y, text=player["id"], fill="white",
-                                        font=("Segoe UI", 9, "bold"))
+                                        font=("Segoe UI", max(6, round(9 * scale)), "bold"))
         for queue in self.queues:
             x, y = self._to_canvas((queue["x"], queue["y"]))
             color = "#c43232" if queue["team"] == "R" else "#2463ae"
             facing = math.radians(queue.get("facing_degrees", 0.0))
             dx, dy = math.cos(facing), -math.sin(facing)
-            radius = 14
-            for offset in (-round(17 * QUEUE_ICON_SCALE), 0, round(17 * QUEUE_ICON_SCALE)):
+            radius = 14 * scale
+            for offset in (
+                -17 * QUEUE_ICON_SCALE * scale,
+                0,
+                17 * QUEUE_ICON_SCALE * scale,
+            ):
                 cx, cy = x + offset * dx, y + offset * dy
                 self.canvas.create_oval(
                     cx - radius, cy - radius, cx + radius, cy + radius,
                     fill=color,
                     outline="#fff15a" if queue["id"] == self.selected_queue else "white",
-                    width=2,
+                    width=normal_line,
                 )
         self._draw_preview_ball()
 
@@ -2149,9 +2631,10 @@ class FloorballSketch:
 
     def _draw_preview_ball(self):
         frame = self._current_frame()
+        scale = self._canvas_scale_factor()
         for position in self._ball_positions_at_frame(frame, visible_only=True):
             x, y = self._to_canvas(position)
-            self._draw_floorball_icon(self.canvas, x, y)
+            self._draw_floorball_icon(self.canvas, x, y, radius=6 * scale)
 
     def _ball_path_visible(self, move, assignments):
         if move["type"] not in ("PASS", "SHOT"):
@@ -2313,7 +2796,7 @@ class FloorballSketch:
             width=max(1, round(scale)),
         )
         for hole_x, hole_y in ((-2, -2), (2, -1), (-1, 2), (3, 2)):
-            hole_radius = max(0.7, scale)
+            hole_radius = scale
             canvas.create_oval(
                 x + hole_x * scale - hole_radius,
                 y + hole_y * scale - hole_radius,
@@ -2711,49 +3194,53 @@ class FloorballSketch:
         )
 
     def _hit_player(self, x, y):
+        radius = 22 * self._canvas_scale_factor()
         for player in reversed(self.players):
             px, py = self._to_canvas((player["x"], player["y"]))
-            if (px - x) ** 2 + (py - y) ** 2 < 22 ** 2:
+            if (px - x) ** 2 + (py - y) ** 2 < radius ** 2:
                 return player
         return None
 
     def _hit_facing_handle(self, x, y):
+        scale = self._canvas_scale_factor()
         for player in reversed(self.players):
             px, py = self._to_canvas((player["x"], player["y"]))
             facing = math.radians(player.get("facing_degrees", 0.0))
-            start = (px + 15 * math.cos(facing), py - 15 * math.sin(facing))
-            end = (px + 30 * math.cos(facing), py - 30 * math.sin(facing))
+            start = (px + 16 * scale * math.cos(facing), py - 16 * scale * math.sin(facing))
+            end = (px + 30 * scale * math.cos(facing), py - 30 * scale * math.sin(facing))
             dx, dy = end[0] - start[0], end[1] - start[1]
             length_squared = dx * dx + dy * dy
             factor = max(0.0, min(1.0, ((x - start[0]) * dx + (y - start[1]) * dy) / length_squared))
             nearest = (start[0] + factor * dx, start[1] + factor * dy)
-            if (nearest[0] - x) ** 2 + (nearest[1] - y) ** 2 <= 10 ** 2:
+            if (nearest[0] - x) ** 2 + (nearest[1] - y) ** 2 <= (10 * scale) ** 2:
                 return player
         return None
 
     def _hit_queue(self, x, y):
+        scale = self._canvas_scale_factor()
         for queue in reversed(self.queues):
             qx, qy = self._to_canvas((queue["x"], queue["y"]))
             facing = math.radians(queue.get("facing_degrees", 0.0))
             dx, dy = math.cos(facing), -math.sin(facing)
             if any(
                 (qx + offset * dx - x) ** 2 + (qy + offset * dy - y) ** 2
-                < round(19 * QUEUE_ICON_SCALE) ** 2
+                < (19 * QUEUE_ICON_SCALE * scale) ** 2
                 for offset in (
-                    -round(17 * QUEUE_ICON_SCALE),
+                    -17 * QUEUE_ICON_SCALE * scale,
                     0,
-                    round(17 * QUEUE_ICON_SCALE),
+                    17 * QUEUE_ICON_SCALE * scale,
                 )
             ):
                 return queue
         return None
 
     def _hit_queue_facing_handle(self, x, y):
+        scale = self._canvas_scale_factor()
         for queue in reversed(self.queues):
             qx, qy = self._to_canvas((queue["x"], queue["y"]))
             facing = math.radians(queue.get("facing_degrees", 0.0))
-            start_offset = round(34 * QUEUE_ICON_SCALE)
-            end_offset = round(50 * QUEUE_ICON_SCALE)
+            start_offset = 34 * QUEUE_ICON_SCALE * scale
+            end_offset = 50 * QUEUE_ICON_SCALE * scale
             start = (qx + start_offset * math.cos(facing), qy - start_offset * math.sin(facing))
             end = (qx + end_offset * math.cos(facing), qy - end_offset * math.sin(facing))
             dx, dy = end[0] - start[0], end[1] - start[1]
@@ -2763,14 +3250,17 @@ class FloorballSketch:
                 min(1.0, ((x - start[0]) * dx + (y - start[1]) * dy) / length_squared),
             )
             nearest = (start[0] + factor * dx, start[1] + factor * dy)
-            if (nearest[0] - x) ** 2 + (nearest[1] - y) ** 2 <= round(10 * QUEUE_ICON_SCALE) ** 2:
+            if (nearest[0] - x) ** 2 + (nearest[1] - y) ** 2 <= (
+                10 * QUEUE_ICON_SCALE * scale
+            ) ** 2:
                 return queue
         return None
 
     def _hit_equipment(self, x, y):
+        scale = self._canvas_scale_factor()
         for item in reversed(self.equipment):
             ix, iy = self._to_canvas((item["x"], item["y"]))
-            radius = 14 if item["type"] == "BALL_PILE" else 11
+            radius = (14 if item["type"] == "BALL_PILE" else 11) * scale
             if (ix - x) ** 2 + (iy - y) ** 2 <= radius ** 2:
                 return item
         return None
@@ -3212,6 +3702,41 @@ class FloorballSketch:
             self._draw()
             self._draw_timeline()
 
+    def _delete_selected_player(self):
+        player_id = self.selected_player
+        player = next(
+            (item for item in self.players if item["id"] == player_id),
+            None,
+        )
+        if player is None:
+            self.status_var.set("Select a player, goalkeeper, or coach to remove.")
+            return
+
+        self._record_undo()
+        self.players = [item for item in self.players if item["id"] != player_id]
+        self.moves = [
+            move for move in self.moves
+            if move.get("player") != player_id and move.get("receiver") != player_id
+        ]
+        self.balls = [ball for ball in self.balls if ball.get("player") != player_id]
+        self.selected_player = None
+        self.selected_timeline_moves = [
+            selected for selected in self.selected_timeline_moves
+            if any(selected is move for move in self.moves)
+        ]
+        if not any(
+            self.selected_timeline_move is selected
+            for selected in self.selected_timeline_moves
+        ):
+            self.selected_timeline_move = (
+                self.selected_timeline_moves[-1]
+                if self.selected_timeline_moves else None
+            )
+        self._refresh_players()
+        self._draw()
+        self._draw_timeline()
+        self.status_var.set(f"Removed {player_id}.")
+
     def _export(self):
         if not self.players and not self.queues:
             messagebox.showwarning(APP_TITLE, "Place at least one player or queue before exporting.")
@@ -3257,6 +3782,10 @@ class FloorballSketch:
                 "rink_height_m": RINK_HEIGHT_M,
             },
             "background_image": self.background_path.name,
+            "goal_positions": {
+                side: list(position)
+                for side, position in GOAL_SKETCH_POSITIONS.items()
+            },
             "players": self.players,
             "queues": self.queues,
             "equipment": self.equipment,
@@ -3545,11 +4074,37 @@ class FloorballSketch:
                 daemon=True,
             ).start()
         elif render_mode in ("top", "perspective"):
-            self.status_var.set(
-                f"Rendering {render_mode} view: {render_directory / (render_mode + '_view.png')}"
-            )
+            output_path = render_directory / f"{render_mode}_view.mp4"
+            self.status_var.set(f"Rendering {render_mode} view video: {output_path}")
+            threading.Thread(
+                target=self._finish_view_render,
+                args=(process, render_mode, output_path),
+                daemon=True,
+            ).start()
         else:
             self.status_var.set(f"Opened {blend_path.name} in Blender with the exercise applied.")
+
+    def _finish_view_render(self, process, render_mode, output_path):
+        try:
+            return_code = process.wait()
+            if return_code:
+                raise RuntimeError(f"Blender exited with code {return_code}.")
+            if not output_path.is_file():
+                raise FileNotFoundError(f"Blender did not create the video: {output_path}")
+        except (OSError, RuntimeError) as error:
+            self.root.after(0, self._view_render_failed, render_mode, str(error))
+            return
+        self.root.after(0, self._view_render_succeeded, render_mode, output_path)
+
+    def _view_render_succeeded(self, render_mode, output_path):
+        self.status_var.set(f"Created {render_mode} view video: {output_path}")
+
+    def _view_render_failed(self, render_mode, error):
+        self.status_var.set(f"{render_mode.title()} view rendering failed.")
+        messagebox.showerror(
+            APP_TITLE,
+            f"Could not render the {render_mode} view video:\n{error}",
+        )
 
     def _finish_video_render(
         self,
