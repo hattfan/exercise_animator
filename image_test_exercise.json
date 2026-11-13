@@ -1,0 +1,299 @@
+{
+  "format": "floorball-exercise",
+  "version": 3,
+  "fps": 24,
+  "exercise_name": "Bildtest - dribbling, försvar och passning",
+  "goal_placement": "left",
+  "voice_audio": "",
+  "voice_intro": "",
+  "music_audio": "",
+  "coordinate_system": {
+    "origin": "bottom_left",
+    "x_range": [
+      0.0,
+      1.0
+    ],
+    "y_range": [
+      0.0,
+      1.0
+    ],
+    "rink_width_m": 29.77,
+    "rink_height_m": 14.95
+  },
+  "background_image": "tom.jpg",
+  "goal_positions": {
+    "left": [
+      0.1,
+      0.5
+    ],
+    "right": [
+      0.9,
+      0.5
+    ]
+  },
+  "players": [
+    {
+      "id": "RGK1",
+      "team": "R",
+      "number": 1,
+      "role": "goalkeeper",
+      "x": 0.12,
+      "y": 0.5,
+      "facing_degrees": 0,
+      "keyframes": [
+        {
+          "frame": 1,
+          "x": 0.12,
+          "y": 0.5
+        }
+      ]
+    },
+    {
+      "id": "R1",
+      "team": "R",
+      "number": 1,
+      "x": 0.78,
+      "y": 0.9,
+      "facing_degrees": 180,
+      "keyframes": [
+        {
+          "frame": 1,
+          "x": 0.78,
+          "y": 0.9
+        }
+      ]
+    },
+    {
+      "id": "R2",
+      "team": "R",
+      "number": 2,
+      "x": 0.2,
+      "y": 0.88,
+      "facing_degrees": 180,
+      "keyframes": [
+        {
+          "frame": 1,
+          "x": 0.2,
+          "y": 0.88
+        }
+      ]
+    },
+    {
+      "id": "R3",
+      "team": "R",
+      "number": 3,
+      "x": 0.82,
+      "y": 0.9,
+      "facing_degrees": 180,
+      "keyframes": [
+        {
+          "frame": 1,
+          "x": 0.82,
+          "y": 0.9
+        }
+      ]
+    },
+    {
+      "id": "B1",
+      "team": "B",
+      "number": 1,
+      "x": 0.46,
+      "y": 0.65,
+      "facing_degrees": 180,
+      "keyframes": [
+        {
+          "frame": 1,
+          "x": 0.46,
+          "y": 0.65
+        }
+      ]
+    }
+  ],
+  "queues": [],
+  "equipment": [],
+  "balls": [
+    {
+      "id": "Ball1",
+      "player": "R1",
+      "start_frame": 1
+    },
+    {
+      "id": "Ball2",
+      "player": "R3",
+      "start_frame": 150
+    }
+  ],
+  "movements": [
+    {
+      "order": 1,
+      "type": "DRIBBLE",
+      "player": "R1",
+      "ball_id": "Ball1",
+      "start_frame": 1,
+      "end_frame": 96,
+      "points": [
+        [
+          0.78,
+          0.9
+        ],
+        [
+          0.68,
+          0.8
+        ],
+        [
+          0.55,
+          0.68
+        ],
+        [
+          0.4,
+          0.58
+        ],
+        [
+          0.27,
+          0.53
+        ]
+      ]
+    },
+    {
+      "order": 2,
+      "type": "BACKRUN",
+      "player": "B1",
+      "start_frame": 1,
+      "end_frame": 96,
+      "points": [
+        [
+          0.46,
+          0.65
+        ],
+        [
+          0.42,
+          0.62
+        ],
+        [
+          0.36,
+          0.58
+        ],
+        [
+          0.31,
+          0.55
+        ]
+      ]
+    },
+    {
+      "order": 3,
+      "type": "SHOT",
+      "player": "R1",
+      "ball_id": "Ball1",
+      "start_frame": 97,
+      "end_frame": 115,
+      "points": [
+        [
+          0.27,
+          0.53
+        ],
+        [
+          0.1,
+          0.5
+        ]
+      ]
+    },
+    {
+      "order": 4,
+      "type": "PASS",
+      "player": "R3",
+      "receiver": "R2",
+      "ball_id": "Ball2",
+      "start_frame": 150,
+      "end_frame": 174,
+      "points": [
+        [
+          0.82,
+          0.9
+        ],
+        [
+          0.2,
+          0.88
+        ]
+      ],
+      "direct_pass": false
+    },
+    {
+      "order": 5,
+      "type": "DRIBBLE",
+      "player": "R2",
+      "ball_id": "Ball2",
+      "start_frame": 175,
+      "end_frame": 275,
+      "points": [
+        [
+          0.2,
+          0.88
+        ],
+        [
+          0.27,
+          0.82
+        ],
+        [
+          0.22,
+          0.75
+        ],
+        [
+          0.29,
+          0.68
+        ],
+        [
+          0.23,
+          0.61
+        ],
+        [
+          0.27,
+          0.55
+        ]
+      ]
+    },
+    {
+      "order": 6,
+      "type": "BACKRUN",
+      "player": "B1",
+      "start_frame": 175,
+      "end_frame": 275,
+      "points": [
+        [
+          0.46,
+          0.65
+        ],
+        [
+          0.42,
+          0.62
+        ],
+        [
+          0.37,
+          0.59
+        ],
+        [
+          0.32,
+          0.56
+        ]
+      ]
+    },
+    {
+      "order": 7,
+      "type": "SHOT",
+      "player": "R2",
+      "ball_id": "Ball2",
+      "start_frame": 276,
+      "end_frame": 294,
+      "points": [
+        [
+          0.27,
+          0.55
+        ],
+        [
+          0.1,
+          0.5
+        ]
+      ]
+    }
+  ],
+  "show_movement_numbers": true
+}

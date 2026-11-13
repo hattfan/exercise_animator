@@ -32,7 +32,7 @@ once on load to the current timing, keeping frame 1 fixed.
 Select a player and choose **Assign from start** in the equipment toolbar to
 give that player a separate ball from frame 1. Dribbles use that ball, and a
 pass transfers the same ball to its receiver. These game balls are separate
-from the **Ball** and **Balls** equipment markers. Older sketches without ball
+from the **Ball** and **Ball pile** equipment markers. Older sketches without ball
 assignments infer them from their dribble, pass, and shot movements when loaded.
 
 ## Reusable test exercise
@@ -40,21 +40,31 @@ assignments infer them from their dribble, pass, and shot movements when loaded.
 `test_sequence.json` stores the R1/coach/goalkeeper test setup and its six
 manually timed movements. In the sketch app, choose **Load JSON** in the
 Render / export panel and open this file to restore the setup without redrawing.
+Choose **Save exercise** from the File menu to save the current sketch in
+`exercise_json/` using its exercise name; it will then appear under **Load exercise**.
 
 ## Rendering and exercise video
 
 Install the video dependency with `python -m pip install -r requirements.txt`.
+The **Generate images** button saves `top_view.png` from `OverviewCamera` and
+`action_view.png` from `ActionCamera`, both from frame 0. Player and coach labels
+use the sketch's existing colors without shadows in the top-view image; the
+ActionCamera image has no circular labels. Facing-direction arrows are omitted
+from both images, while movement-path arrows remain.
 The **Render top view (MP4)** and **Render perspective view (MP4)** buttons
 render `OverviewCamera` and `ActionCamera`, respectively, at 24 fps and 70%
-playback speed using a longer, denser frame sequence. To create a complete
+playback speed using a longer, denser frame sequence. The complete video has
+an adjustable 10%-100% playback speed (70% by default); slower settings expand
+the timeline and increase the rendered frame count. To create a complete
 exercise video, enter an exercise name and optionally choose an intro
 voice-over, a voice-over for the exercise, and music. `music.mp3` beside the app
 is selected by default when present. The app renders `OverviewCamera` and
-`ActionCamera` separately at 24 fps and 70% playback speed, then combines them
-after a four-second-or-longer logo/title intro. Audio remains at its original speed.
-Music starts when the exercise voice-over ends and fills the remainder. The
-final MP4 uses the exercise name and is saved with the camera clips in a
-timestamped folder under `renders/`.
+`ActionCamera` separately at the selected playback speed. The complete MP4
+shows a five-second logo/title card, the top view, the perspective view, and a
+logo outro. Audio remains at its original speed. Without voice-over, music
+plays throughout; with voice-over, the narration plays first and music follows
+it through the end card. The final MP4 uses the exercise name and is saved with
+the camera clips in a timestamped folder under `renders/`.
 
 ## Local AI movement suggestions
 

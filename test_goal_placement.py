@@ -47,6 +47,7 @@ class GoalPlacementExportTests(unittest.TestCase):
             with self.subTest(label=label):
                 sketch = FloorballSketch.__new__(FloorballSketch)
                 sketch.goal_placement_var = FakeVariable(label)
+                sketch.show_movement_numbers_var = FakeVariable(True)
                 sketch.exercise_name_var = FakeVariable("Exercise")
                 sketch.voice_audio_var = FakeVariable("")
                 sketch.voice_intro_var = FakeVariable("")
