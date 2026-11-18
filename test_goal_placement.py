@@ -51,6 +51,10 @@ class GoalPlacementExportTests(unittest.TestCase):
                 sketch.exercise_name_var = FakeVariable("Exercise")
                 sketch.voice_audio_var = FakeVariable("")
                 sketch.voice_intro_var = FakeVariable("")
+                sketch.voice_audio_text_source = ""
+                sketch.voice_audio_text_english = ""
+                sketch.voice_intro_text_source = ""
+                sketch.voice_intro_text_english = ""
                 sketch.music_audio_var = FakeVariable("")
                 sketch.background_path = SimpleNamespace(name="rink.jpg")
                 sketch.players = []

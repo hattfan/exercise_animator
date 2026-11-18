@@ -2,12 +2,13 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
-from floorball_sketch import FloorballSketch
+from floorball_sketch import FloorballSketch, _shift_exercise_activity
 
 
 class FakeTimelineCanvas:
     def __init__(self):
         self.scroll = None
+        self.configuration = {}
 
     def canvasx(self, value):
         return value
@@ -17,6 +18,9 @@ class FakeTimelineCanvas:
 
     def yview_scroll(self, steps, units):
         self.scroll = (steps, units)
+
+    def configure(self, **kwargs):
+        self.configuration.update(kwargs)
 
 
 class FakeVariable:
@@ -39,6 +43,12 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.sketch.timeline_marquee = None
         self.sketch.frame_var = FakeVariable(1)
         self.sketch.timeline_zoom = 4
+        self.sketch.pause_intervals = []
+        self.sketch._playback_pause_index = 0
+        self.sketch._playback_pause_remaining = 0
+        self.sketch._playback_pause_elapsed = 0
+        self.sketch._playback_pause_seek_index = None
+        self.sketch.sound_preview_enabled = False
         self.sketch.timeline_ripple_var = FakeVariable(False)
         self.sketch.start_move_at_playhead_var = FakeVariable(False)
 
@@ -181,6 +191,31 @@ class TimelineSchedulingTests(unittest.TestCase):
             180.0,
         )
 
+    def test_preview_facing_during_dribble_follows_the_movement_path(self):
+        self.sketch.moves = [
+            {
+                "order": 1,
+                "type": "DRIBBLE",
+                "player": "R1",
+                "start_frame": 1,
+                "end_frame": 11,
+                "points": [(0.1, 0.2), (0.5, 0.2)],
+            },
+        ]
+
+        with patch.object(
+            self.sketch,
+            "_dribble_path",
+            return_value=[(0.1, 0.2), (0.5, 0.6)],
+        ) as dribble_path:
+            facing = self.sketch._preview_facing_degrees(
+                self.sketch.players[0],
+                5,
+            )
+
+        self.assertEqual(facing, 0.0)
+        dribble_path.assert_not_called()
+
     def test_direct_pass_starts_at_arrival_but_hold_waits(self):
         run = {
             "order": 0, "type": "RUN", "player": "Coach",
@@ -274,6 +309,76 @@ class TimelineSchedulingTests(unittest.TestCase):
             [(10, 20)],
         )
         self.sketch._record_undo.assert_called_once()
+
+    def test_timeline_shows_the_fixed_video_intro_label_interval(self):
+        self.sketch.label_intervals = []
+        self.sketch.label_intro_duration_seconds = 3.0
+
+        labels_row = next(
+            row for row in self.sketch._timeline_rows([])
+            if row["kind"] == "labels"
+        )
+        intro = next(
+            event for event in labels_row["events"]
+            if event.get("fixed_intro")
+        )
+
+        self.assertEqual((intro["start"], intro["end"]), (1, 71))
+        self.assertEqual(intro["label"], "Intro labels (3s)")
+        self.assertFalse(intro["interactive"])
+        self.assertEqual(self.sketch.label_intervals, [])
+
+    def test_new_movements_start_after_the_fixed_label_intro(self):
+        self.sketch.label_intro_duration_seconds = 3.0
+        self.sketch.label_intro_delay_applied = True
+
+        self.assertEqual(self.sketch._new_move_start_frame(1, "R1", "RUN"), 72)
+
+    def test_activity_shift_moves_timeline_data_after_the_intro(self):
+        exercise = {
+            "players": [{"keyframes": [{"frame": 1, "x": 0.2, "y": 0.3}]}],
+            "movements": [{"start_frame": 1, "end_frame": 20}],
+            "balls": [{"start_frame": 1}],
+            "label_intervals": [{"start_frame": 1, "end_frame": 10}],
+            "pause_intervals": [{"frame": 1, "duration_seconds": 2.0}],
+        }
+
+        _shift_exercise_activity(exercise, 71)
+
+        self.assertEqual(exercise["players"][0]["keyframes"][0]["frame"], 72)
+        self.assertEqual(
+            (exercise["movements"][0]["start_frame"], exercise["movements"][0]["end_frame"]),
+            (72, 91),
+        )
+        self.assertEqual(exercise["balls"][0]["start_frame"], 72)
+        self.assertEqual(
+            (exercise["label_intervals"][0]["start_frame"], exercise["label_intervals"][0]["end_frame"]),
+            (72, 81),
+        )
+        self.assertEqual(exercise["pause_intervals"][0]["frame"], 72)
+
+    def test_delete_selected_removes_player_label_interval(self):
+        interval = {
+            "type": "LABELS",
+            "order": 1,
+            "start_frame": 10,
+            "end_frame": 30,
+        }
+        self.sketch.label_intervals = [interval]
+        self.sketch.selected_timeline_label_interval = interval
+        self.sketch._record_undo = Mock()
+        self.sketch._draw_timeline = Mock()
+        self.sketch.status_var = Mock()
+
+        self.sketch._delete_selected_moves()
+
+        self.assertEqual(self.sketch.label_intervals, [])
+        self.assertIsNone(self.sketch.selected_timeline_label_interval)
+        self.sketch._record_undo.assert_called_once_with()
+        self.sketch._draw_timeline.assert_called_once_with()
+        self.sketch.status_var.set.assert_called_once_with(
+            "Removed player-label visibility interval."
+        )
 
     def test_rotate_action_animates_facing_and_has_a_timeline_event(self):
         self.sketch.players = [{
@@ -553,6 +658,31 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertTrue(self.sketch.moves[-1]["start_at_playhead"])
         self.sketch._overlapped_action_start_frame.assert_not_called()
 
+    def test_drawing_a_shot_at_playhead_uses_player_position_at_that_frame(self):
+        self.sketch.players = [{"id": "R1"}]
+        self.sketch.mode = "draw"
+        self.sketch._placing_player = None
+        self.sketch._placement_start = None
+        self.sketch.selected_player = "R1"
+        self.sketch.current_move_type = FakeVariable("SHOT")
+        self.sketch.frame_var = FakeVariable(42)
+        self.sketch.start_move_at_playhead_var.set(True)
+        self.sketch._zoomed_canvas_rect = lambda: (0, 0, 100, 100)
+        self.sketch._prepare_new_move_order = Mock()
+        self.sketch._previous_move_for_player = Mock(return_value={"type": "RUN"})
+        self.sketch._preview_position = Mock(return_value=(0.7, 0.8))
+        self.sketch._movement_start_position = Mock(return_value=(0.2, 0.3))
+        self.sketch._draw = Mock()
+
+        self.sketch._mouse_down(SimpleNamespace(x=50, y=50))
+
+        self.assertEqual(self.sketch.current_stroke, [(0.7, 0.8)])
+        self.sketch._preview_position.assert_called_once_with(
+            self.sketch.players[0],
+            42,
+        )
+        self.sketch._movement_start_position.assert_not_called()
+
     def test_explicitly_started_initial_pass_keeps_its_timeline_frame(self):
         passing = {
             "order": 1,
@@ -646,7 +776,7 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.sketch._record_undo.assert_called_once_with()
         self.sketch.status_var.set.assert_called_once_with("Removed Ball1.")
 
-    def test_audio_preview_seeks_when_scrubbing_but_not_during_playback(self):
+    def test_audio_sync_seeks_when_requested_but_not_during_playback(self):
         music = Mock()
         mixer = SimpleNamespace(
             get_init=Mock(return_value=(44100, -16, 2)),
@@ -672,6 +802,262 @@ class TimelineSchedulingTests(unittest.TestCase):
             [call.kwargs["start"] for call in music.play.call_args_list],
             [1.0, 2.0],
         )
+
+    def test_toggling_playback_pauses_and_resumes_audio_without_reseeking(self):
+        music = Mock()
+        mixer = SimpleNamespace(
+            get_init=Mock(return_value=(44100, -16, 2)),
+            music=music,
+        )
+        self.sketch._audio_preview_backend = SimpleNamespace(
+            error=RuntimeError,
+            mixer=mixer,
+        )
+        self.sketch._audio_preview_paused = False
+        self.sketch.sound_preview_enabled = True
+        self.sketch.playing = True
+        self.sketch.play_after_id = "after-id"
+        self.sketch._playback_pause_remaining = 0
+        self.sketch._playback_pause_elapsed = 0
+        self.sketch.root = Mock()
+        self.sketch.frame_var = FakeVariable(10)
+        self.sketch.pause_intervals = []
+        self.sketch._max_frame = Mock(return_value=20)
+        self.sketch._sync_audio_preview = Mock()
+        self.sketch._play_next_frame = Mock()
+        music.get_busy.return_value = True
+
+        self.sketch._toggle_playback()
+        self.assertTrue(self.sketch._audio_preview_paused)
+        music.pause.assert_called_once_with()
+
+        self.sketch._toggle_playback()
+
+        music.unpause.assert_called_once_with()
+        music.stop.assert_not_called()
+        self.sketch._sync_audio_preview.assert_not_called()
+        self.sketch._play_next_frame.assert_called_once_with()
+
+    def test_frame_changes_only_sync_audio_while_playing(self):
+        self.sketch.players = []
+        self.sketch.frame_var = FakeVariable(10)
+        self.sketch._draw = Mock()
+        self.sketch._draw_timeline = Mock()
+        self.sketch.sound_preview_enabled = True
+        self.sketch.playing = False
+        self.sketch._suppress_audio_frame_sync = False
+        self.sketch._sync_audio_preview = Mock()
+
+        self.sketch._frame_changed()
+        self.sketch._sync_audio_preview.assert_not_called()
+
+        self.sketch.playing = True
+        self.sketch._frame_changed()
+        self.sketch._sync_audio_preview.assert_called_once_with(10)
+
+    def test_insert_pause_uses_current_frame_and_five_second_default(self):
+        self.sketch.frame_var = FakeVariable(42)
+        self.sketch.pause_intervals = []
+        self.sketch.playing = False
+        self.sketch.root = Mock()
+        self.sketch.status_var = Mock()
+        self.sketch._record_undo = Mock()
+        self.sketch._draw_timeline = Mock()
+
+        with patch(
+            "floorball_sketch.simpledialog.askfloat",
+            return_value=5.0,
+        ) as ask_duration:
+            self.sketch._insert_timeline_pause()
+
+        ask_duration.assert_called_once()
+        self.assertEqual(
+            self.sketch.pause_intervals,
+            [{"frame": 42, "duration_seconds": 5.0}],
+        )
+        self.sketch._record_undo.assert_called_once_with()
+        self.sketch._draw_timeline.assert_called_once_with()
+
+    def test_timeline_shows_pause_duration_and_shifts_later_events(self):
+        self.sketch.pause_intervals = [
+            {"frame": 10, "duration_seconds": 1.0},
+        ]
+        self.sketch.players = [{"id": "R1"}]
+        self.sketch.balls = []
+        move = {
+            "type": "RUN",
+            "order": 1,
+            "player": "R1",
+            "start_frame": 11,
+            "end_frame": 20,
+            "points": [(0.1, 0.1), (0.9, 0.9)],
+        }
+
+        rows = self.sketch._timeline_rows([move])
+        pause = rows[-1]["events"][0]
+        movement = next(row for row in rows if row["kind"] == "player")["events"][0]
+
+        self.assertEqual((pause["start"], pause["end"]), (10, 34))
+        self.assertEqual((movement["start"], movement["end"]), (35, 44))
+        self.assertEqual(self.sketch._display_frame_to_timeline_frame(34), 10)
+        self.assertEqual(self.sketch._display_frame_to_timeline_frame(35), 11)
+
+    def test_timeline_seek_preserves_clicked_position_inside_pause(self):
+        self.sketch.pause_intervals = [
+            {"frame": 10, "duration_seconds": 1.0},
+        ]
+
+        self.sketch._seek_timeline_to_x(180 + (20 - 1) * 4)
+
+        self.assertEqual(self.sketch.frame_var.get(), 10)
+        self.assertEqual(self.sketch._display_playhead_frame(), 20)
+        self.assertEqual(self.sketch._playback_pause_elapsed, 10)
+        self.assertEqual(self.sketch._playback_pause_remaining, 14)
+
+        self.sketch._seek_timeline_to_x(180 + (40 - 1) * 4)
+
+        self.assertEqual(self.sketch.frame_var.get(), 16)
+        self.assertEqual(self.sketch._display_playhead_frame(), 40)
+        self.assertEqual(self.sketch._playback_pause_elapsed, 0)
+        self.assertIsNone(self.sketch._playback_pause_seek_index)
+
+    def test_clicking_empty_timeline_during_pause_positions_playhead(self):
+        self.sketch.pause_intervals = [
+            {"frame": 10, "duration_seconds": 1.0},
+        ]
+        self.sketch.timeline_rows = []
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch._draw_timeline = Mock()
+        self.sketch._draw = Mock()
+
+        self.sketch._timeline_mouse_down(
+            SimpleNamespace(x=180 + (20 - 1) * 4, y=40, state=0)
+        )
+
+        self.assertEqual(self.sketch.frame_var.get(), 10)
+        self.assertEqual(self.sketch._display_playhead_frame(), 20)
+
+    def test_timeline_seek_restarts_audio_at_playhead_position(self):
+        self.sketch.sound_preview_enabled = True
+        self.sketch.playing = False
+        self.sketch._stop_audio_preview = Mock()
+        self.sketch._seek_timeline_to_x(180 + (100 - 1) * 4)
+
+        self.assertEqual(self.sketch.frame_var.get(), 100)
+        self.sketch._stop_audio_preview.assert_called_once_with()
+
+        self.sketch.playing = True
+        self.sketch._sync_audio_preview = Mock()
+        self.sketch._seek_timeline_to_x(180 + (100 - 1) * 4)
+
+        self.sketch._sync_audio_preview.assert_called_once_with(
+            100,
+            force_restart=True,
+        )
+
+    def test_playback_starts_audio_from_timeline_frame_100(self):
+        self.sketch.frame_var = FakeVariable(100)
+        self.sketch.playing = False
+        self.sketch._playback_pause_seek_index = None
+        self.sketch._playback_pause_remaining = 0
+        self.sketch._playback_pause_elapsed = 0
+        self.sketch._max_frame = Mock(return_value=250)
+        self.sketch._resume_audio_preview = Mock(return_value=False)
+        self.sketch._sync_audio_preview = Mock()
+        self.sketch._play_next_frame = Mock()
+        self.sketch.root = Mock()
+
+        self.sketch._toggle_playback()
+
+        self.sketch._sync_audio_preview.assert_called_once_with(
+            100,
+            force_restart=True,
+        )
+
+    def test_playback_holds_at_pause_frame_before_resuming(self):
+        self.sketch.frame_var = FakeVariable(10)
+        self.sketch.pause_intervals = [
+            {"frame": 10, "duration_seconds": 3 / 24},
+        ]
+        self.sketch.playing = True
+        self.sketch._playback_pause_index = 0
+        self.sketch._playback_pause_remaining = 0
+        self.sketch._max_frame = Mock(return_value=20)
+        self.sketch._sync_audio_preview = Mock()
+        self.sketch._draw_timeline = Mock()
+        self.sketch.root = Mock()
+
+        self.sketch._play_next_frame()
+        self.assertEqual(self.sketch.frame_var.get(), 10)
+        self.assertEqual(self.sketch._playback_pause_remaining, 2)
+
+        self.sketch._play_next_frame()
+        self.assertEqual(self.sketch.frame_var.get(), 10)
+        self.sketch._play_next_frame()
+        self.assertEqual(self.sketch.frame_var.get(), 11)
+
+    def test_playhead_advances_inside_pause_while_animation_frame_is_held(self):
+        self.sketch.frame_var = FakeVariable(10)
+        self.sketch.pause_intervals = [
+            {"frame": 10, "duration_seconds": 5.0},
+        ]
+        self.sketch.playing = True
+        self.sketch._playback_pause_remaining = 100
+        self.sketch._playback_pause_elapsed = 3
+
+        self.assertEqual(self.sketch._display_playhead_frame(), 13)
+        self.assertEqual(self.sketch.frame_var.get(), 10)
+
+    def test_pause_right_edge_resizes_duration_and_is_indicated_by_cursor(self):
+        pause = {"frame": 10, "duration_seconds": 1.0}
+        event_layout = {
+            "move": pause,
+            "start": 10,
+            "end": 34,
+            "left": 210,
+            "right": 282,
+            "top": 40,
+            "bottom": 55,
+            "interactive": True,
+            "pause": True,
+        }
+        self.sketch.pause_intervals = [pause]
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch.timeline_rows = [{
+            "kind": "pauses",
+            "top": 35,
+            "height": 30,
+            "events": [event_layout],
+        }]
+        self.sketch.timeline_zoom = 2
+        self.sketch.timeline_drag = None
+        self.sketch.timeline_marquee = None
+        self.sketch.frame_var = FakeVariable(1)
+        self.sketch.selected_timeline_pause = None
+        self.sketch.selected_timeline_label_interval = None
+        self.sketch.selected_timeline_move = None
+        self.sketch.selected_timeline_moves = []
+        self.sketch.selected_timeline_ball = None
+        self.sketch._draw_timeline = Mock()
+        self.sketch._capture_undo_state = lambda: {
+            "moves": [],
+            "pause_intervals": [{**pause}],
+            "label_intervals": [],
+        }
+        self.sketch._record_undo = Mock()
+        self.sketch.status_var = Mock()
+
+        self.sketch._timeline_mouse_move(SimpleNamespace(x=280, y=48))
+        self.assertEqual(
+            self.sketch.timeline_canvas.configuration["cursor"],
+            "sb_h_double_arrow",
+        )
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=282, y=48, state=0))
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=288, y=48))
+        self.sketch._timeline_mouse_up(SimpleNamespace(x=288, y=48))
+
+        self.assertAlmostEqual(pause["duration_seconds"], 27 / 24)
+        self.sketch._record_undo.assert_called_once()
 
     def test_repeat_selected_sequence_preserves_timing_and_assigns_new_orders(self):
         first = {
@@ -769,6 +1155,71 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         self.assertEqual(self.sketch.moves[0]["type"], "PASS")
         self.assertTrue(self.sketch.moves[0]["flip_pass"])
+
+    def test_pass_to_receiver_warns_when_passer_has_no_ball(self):
+        self.sketch.players = [{"id": "R1"}, {"id": "Coach"}]
+        self.sketch.selected_player = "R1"
+        self.sketch.moves = []
+        self.sketch.order_var = FakeVariable(1)
+        self.sketch.timeline_speed_var = FakeVariable(1.0)
+        self.sketch.direct_pass_var = FakeVariable(False)
+        self.sketch.flip_pass_var = FakeVariable(False)
+        self.sketch.status_var = Mock()
+        self.sketch._prepare_new_move_order = Mock(return_value=1)
+        self.sketch._new_move_start_frame = Mock(return_value=1)
+        self.sketch._movement_start_position = Mock(return_value=(0.1, 0.2))
+        self.sketch._preview_position = Mock(return_value=(0.8, 0.7))
+        self.sketch._movement_duration_frames = Mock(return_value=12)
+        self.sketch._initial_pass_lead_in_for_candidate = Mock(return_value=0)
+        self.sketch._pass_endpoint_at_arrival = Mock(return_value=(0.8, 0.7))
+        self.sketch._overlapped_action_start_frame = Mock(return_value=1)
+        self.sketch._record_undo = Mock()
+        self.sketch._add_initial_pass_lead_in = Mock()
+        self.sketch._frame_changed = Mock()
+
+        with patch.object(self.sketch, "_ball_move_assignments", return_value={}):
+            with patch("floorball_sketch.messagebox.showwarning") as showwarning:
+                self.sketch._create_pass_to_receiver("Coach")
+
+        showwarning.assert_called_once()
+
+    def test_video_speed_rescales_timeline_and_player_keyframes(self):
+        self.sketch._timeline_video_speed = 70
+        self.sketch.video_playback_speed_var = FakeVariable("50")
+        self.sketch.frame_var = FakeVariable(11)
+        self.sketch.players = [{
+            "id": "R1",
+            "keyframes": [{"frame": 11, "x": 0.1, "y": 0.2}],
+        }]
+        self.sketch.balls = [{"id": "Ball1", "player": "R1", "start_frame": 11}]
+        self.sketch.moves = [{
+            "order": 1,
+            "type": "RUN",
+            "player": "R1",
+            "start_frame": 3,
+            "end_frame": 11,
+            "points": [(0.1, 0.2), (0.8, 0.7)],
+        }]
+        self.sketch.label_intervals = [{
+            "start_frame": 11,
+            "end_frame": 20,
+        }]
+        self.sketch.status_var = Mock()
+        self.sketch._capture_undo_state = Mock(return_value={})
+        self.sketch._record_undo = Mock()
+        self.sketch._frame_changed = Mock()
+
+        self.sketch._apply_video_playback_speed()
+
+        self.assertEqual(self.sketch.moves[0]["start_frame"], 4)
+        self.assertEqual(self.sketch.moves[0]["end_frame"], 15)
+        self.assertEqual(self.sketch.players[0]["keyframes"][0]["frame"], 15)
+        self.assertEqual(self.sketch.balls[0]["start_frame"], 15)
+        self.assertEqual(self.sketch.label_intervals[0]["end_frame"], 28)
+        self.assertEqual(self.sketch.frame_var.get(), 15)
+        self.assertEqual(self.sketch._timeline_video_speed, 50)
+        self.sketch._record_undo.assert_called_once()
+        self.sketch._frame_changed.assert_called_once()
 
     def test_flip_setting_updates_selected_pass(self):
         passing = {
@@ -1066,6 +1517,48 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertNotEqual(move["points"], [(0.1, 0.2), (0.5, 0.6)])
         self.assertEqual(following_move["points"], [(0.8, 0.9), (0.7, 0.75)])
         self.assertEqual(recorded, [undo_state])
+        self.assertEqual(self.sketch.mode, "select")
+
+    def test_redrawing_shot_keeps_following_player_move_and_path_is_straight(self):
+        start = (0.1, 0.2)
+        endpoint = (0.8, 0.9)
+        move = {
+            "order": 4,
+            "type": "SHOT",
+            "player": "R1",
+            "points": [start, (0.5, 0.6)],
+            "outcome": "GOAL",
+        }
+        following_move = {
+            "order": 5,
+            "type": "RUN",
+            "player": "R1",
+            "points": [(0.6, 0.7), (0.9, 0.95)],
+        }
+        self.sketch.moves = [move, following_move]
+        self.sketch._redraw_move = move
+        self.sketch._redraw_start = start
+        self.sketch._redraw_undo_state = {"moves": [move.copy()]}
+        self.sketch.current_stroke = [start, (0.4, 0.5)]
+        self.sketch._to_norm = Mock(return_value=endpoint)
+        self.sketch._format_path = Mock(return_value=[start, endpoint])
+        self.sketch._record_undo = Mock()
+        self.sketch._draw = Mock()
+        self.sketch._draw_timeline = Mock()
+        self.sketch._update_mode_buttons = Mock()
+        self.sketch.status_var = Mock()
+        self.sketch.mode = "redraw"
+
+        self.sketch._finish_redraw_selected_movement(SimpleNamespace(x=0, y=0))
+
+        self.sketch._format_path.assert_called_once_with(
+            [start, (0.4, 0.5), endpoint],
+            straight=True,
+        )
+        self.assertEqual(move["points"], [start, endpoint])
+        self.assertEqual(move["type"], "SHOT")
+        self.assertEqual(move["outcome"], "GOAL")
+        self.assertEqual(following_move["points"], [(0.6, 0.7), (0.9, 0.95)])
         self.assertEqual(self.sketch.mode, "select")
 
     def test_timeline_mousewheel_scrolls_through_rows_faster(self):

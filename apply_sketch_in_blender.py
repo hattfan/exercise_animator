@@ -33,7 +33,11 @@ DEFAULT_GOAL_POSITIONS = {
     "right": (0.9, 0.5),
 }
 BLENDER_GOAL_VERTICAL_OFFSET_RATIO = 0.012
-VIDEO_PLAYBACK_SPEED = 0.7
+DEFAULT_LABEL_INTRO_DURATION_SECONDS = 3.0
+VIDEO_PLAYBACK_SPEED = 0.6
+FAST_PREVIEW_FRAME_STEP = 4
+FAST_PREVIEW_RESOLUTION_SCALE = 0.25
+FAST_PREVIEW_CYCLES_SAMPLES = 8
 
 
 def upgrade_exercise_timeline(exercise):
@@ -77,7 +81,7 @@ def find_exercise_file():
     blend_path = Path(bpy.data.filepath)
     candidates = [Path.cwd() / "floorball_exercise.json"]
     if blend_path.name:
-        candidates.insert(0, blend_path.with_name("floorball_exercise.json"))
+        candidates.append(blend_path.with_name("floorball_exercise.json"))
     for candidate in candidates:
         if candidate.is_file():
             return candidate
@@ -229,13 +233,67 @@ def remap_copied_object_references(copies):
                 remap_constraint(constraint)
 
 
+def attach_copied_sticks_to_hand_bones(copies):
+    for source, duplicate in copies.items():
+        if source.type != "MESH" or "stick" not in source.name.casefold():
+            continue
+        armature_constraint = next(
+            (
+                constraint for constraint in source.constraints
+                if constraint.type == "ARMATURE"
+            ),
+            None,
+        )
+        target = next(
+            (
+                target for target in armature_constraint.targets
+                if target.target in copies and target.subtarget
+            ),
+            None,
+        ) if armature_constraint else None
+        if target is None:
+            continue
+        source_rig = target.target
+        duplicate_rig = copies[source_rig]
+        source_bone = source_rig.pose.bones.get(target.subtarget)
+        if source_bone is None or duplicate_rig.pose.bones.get(target.subtarget) is None:
+            raise ValueError(
+                f"Stick {source.name!r} refers to missing hand bone "
+                f"{target.subtarget!r}."
+            )
+        bone_world = source_rig.matrix_world @ source_bone.matrix
+        stick_in_bone_space = bone_world.inverted() @ source.matrix_world
+        duplicate.parent = duplicate_rig
+        duplicate.parent_type = "BONE"
+        duplicate.parent_bone = target.subtarget
+        duplicate.matrix_parent_inverse = Matrix.Identity(4)
+        duplicate.matrix_basis = stick_in_bone_space
+        for constraint in list(duplicate.constraints):
+            if constraint.type == "ARMATURE":
+                duplicate.constraints.remove(constraint)
+
+
 def duplicate_player(template, number=None, player_id=None):
     sources = []
+    related_armatures = {}
     pending = [template]
     while pending:
         source = pending.pop()
+        if source in sources:
+            continue
         sources.append(source)
         pending.extend(source.children)
+        if source.type == "ARMATURE":
+            for candidate in bpy.context.scene.objects:
+                if candidate in sources or candidate is source:
+                    continue
+                uses_armature = any(
+                    modifier.type == "ARMATURE" and modifier.object is source
+                    for modifier in candidate.modifiers
+                )
+                if uses_armature:
+                    related_armatures[candidate] = source
+                    pending.append(candidate)
 
     copies = {}
     world_matrices = {source: source.matrix_world.copy() for source in sources}
@@ -257,10 +315,11 @@ def duplicate_player(template, number=None, player_id=None):
         collection.objects.link(duplicate)
         copies[source] = duplicate
     for source, duplicate in copies.items():
-        if source.parent in copies:
-            duplicate.parent = copies[source.parent]
+        parent = source.parent if source.parent in copies else related_armatures.get(source)
+        duplicate.parent = copies.get(parent)
         duplicate.matrix_world = world_matrices[source]
     remap_copied_object_references(copies)
+    attach_copied_sticks_to_hand_bones(copies)
     return copies[template]
 
 
@@ -346,42 +405,7 @@ def duplicate_queue_member(template, queue_id):
         duplicate.parent = copies.get(parent)
         duplicate.matrix_world = world_matrices[source]
     remap_copied_object_references(copies)
-    for source, duplicate in copies.items():
-        if source.type == "MESH" and "stick" in source.name.casefold():
-            armature_constraint = next(
-                (
-                    constraint for constraint in source.constraints
-                    if constraint.type == "ARMATURE"
-                ),
-                None,
-            )
-            target = next(
-                (
-                    target for target in armature_constraint.targets
-                    if target.target in copies and target.subtarget
-                ),
-                None,
-            ) if armature_constraint else None
-            if target is None:
-                continue
-            source_rig = target.target
-            duplicate_rig = copies[source_rig]
-            source_bone = source_rig.pose.bones.get(target.subtarget)
-            if source_bone is None or duplicate_rig.pose.bones.get(target.subtarget) is None:
-                raise ValueError(
-                    f"Queue stick {source.name!r} refers to missing hand bone "
-                    f"{target.subtarget!r}."
-                )
-            bone_world = source_rig.matrix_world @ source_bone.matrix
-            stick_in_bone_space = bone_world.inverted() @ source.matrix_world
-            duplicate.parent = duplicate_rig
-            duplicate.parent_type = "BONE"
-            duplicate.parent_bone = target.subtarget
-            duplicate.matrix_parent_inverse = Matrix.Identity(4)
-            duplicate.matrix_basis = stick_in_bone_space
-            for constraint in list(duplicate.constraints):
-                if constraint.type == "ARMATURE":
-                    duplicate.constraints.remove(constraint)
+    attach_copied_sticks_to_hand_bones(copies)
     return copies[template]
 
 
@@ -559,18 +583,20 @@ def goal_shot_trajectory(origin, target, goal, ball_radius, ground_height):
     back_plane = minimum[depth_axis] if toward_back == 1 else maximum[depth_axis]
     width_min = minimum[width_axis] + ball_radius
     width_max = maximum[width_axis] - ball_radius
-    corner_width = min(
-        (width_min, width_max),
-        key=lambda value: abs(value - target[width_axis]),
-    )
+    corner_width = max(width_min, min(width_max, target[width_axis]))
     top_height = max(point.z for point in corners) - ball_radius
+    front_plane = maximum[depth_axis] if toward_back == 1 else minimum[depth_axis]
+    entry = origin.copy()
+    entry[depth_axis] = front_plane - toward_back * ball_radius
+    entry[width_axis] = corner_width
+    entry.z = top_height
     corner = origin.copy()
     corner[depth_axis] = back_plane + toward_back * ball_radius
     corner[width_axis] = corner_width
     corner.z = top_height
     drop = corner.copy()
     drop.z = ground_height
-    return [origin, corner, drop]
+    return [origin, entry, corner, drop]
 
 
 def object_matrix_at_frame(obj, frame):
@@ -588,9 +614,10 @@ def object_position_at_frame(obj, frame):
     return object_matrix_at_frame(obj, frame).translation
 
 
-def configure_video_output(scene):
+def configure_video_output(scene, fast_preview=False):
     scene.render.use_sequencer = False
     scene.render.fps_base = 1.0
+    scene.frame_step = FAST_PREVIEW_FRAME_STEP if fast_preview else 1
     scene.render.image_settings.media_type = "VIDEO"
     scene.render.image_settings.file_format = "FFMPEG"
     scene.render.ffmpeg.format = "MPEG4"
@@ -599,8 +626,8 @@ def configure_video_output(scene):
     scene.render.ffmpeg.audio_mixrate = 48000
 
 
-def render_video_camera(scene, camera, output_path):
-    configure_video_output(scene)
+def render_video_camera(scene, camera, output_path, fast_preview=False):
+    configure_video_output(scene, fast_preview)
     camera_markers = [
         (marker, marker.camera)
         for marker in scene.timeline_markers
@@ -626,6 +653,7 @@ def render_still_camera(
     output_path,
     frame,
     show_labels=True,
+    show_arrows=False,
     visible_player_ids=None,
     player_objects=None,
 ):
@@ -643,6 +671,17 @@ def render_still_camera(
         for obj in scene.objects
         if obj.get("sketch_generated_arrow")
     ]
+    arrow_visibility_states = [
+        (obj, obj.hide_render)
+        for obj, _visible_shadow in arrow_shadow_states
+    ]
+    arrow_visibility_curves = [
+        (curve, curve.mute)
+        for obj, _hide_render in arrow_visibility_states
+        if obj.animation_data and obj.animation_data.action
+        for curve in action_fcurves(obj.animation_data.action, obj.animation_data)
+        if curve.data_path == "hide_render"
+    ]
     label_shadow_states = [
         (obj, obj.visible_shadow)
         for obj in scene.objects
@@ -656,8 +695,14 @@ def render_still_camera(
     try:
         for marker, _ in camera_markers:
             marker.camera = camera
+        if show_arrows:
+            for curve, _ in arrow_visibility_curves:
+                curve.mute = True
         scene.frame_set(frame)
         scene.camera = camera
+        if show_arrows:
+            for obj, _ in arrow_visibility_states:
+                obj.hide_render = False
         if visible_player_ids is not None:
             visible_player_ids = set(visible_player_ids)
             for player_id, root in (player_objects or {}).items():
@@ -689,20 +734,65 @@ def render_still_camera(
         for obj, collections in label_collection_states:
             for collection in collections:
                 collection.objects.link(obj)
+        for curve, mute in arrow_visibility_curves:
+            curve.mute = mute
+        for obj, hide_render in arrow_visibility_states:
+            obj.hide_render = hide_render
         scene.camera = previous_camera
 
 
-def render_video_cameras(scene, output_directory):
-    for camera_name, output_name in (
-        ("OverviewCamera", "overview"),
-        ("ActionCamera", "action"),
-    ):
-        camera = get_render_camera(camera_name)
-        render_video_camera(
-            scene,
-            camera,
-            output_directory / f"{output_name}.mp4",
-        )
+def render_video_cameras(scene, output_directory, fast_preview=False):
+    labels = [
+        obj for obj in scene.objects
+        if obj.get("sketch_generated_frame0_label") and obj.type == "MESH"
+    ]
+    original_rotations = [
+        (obj, obj.rotation_euler.copy())
+        for obj in labels
+    ]
+    previous_frame = scene.frame_current
+    arrows = [
+        obj for obj in scene.objects
+        if obj.get("sketch_generated_arrow")
+    ]
+    original_arrow_visibility = [
+        (obj, obj.hide_render)
+        for obj in arrows
+    ]
+    arrow_visibility_curves = [
+        (curve, curve.mute)
+        for obj in arrows
+        if obj.animation_data and obj.animation_data.action
+        for curve in action_fcurves(obj.animation_data.action, obj.animation_data)
+        if curve.data_path == "hide_render"
+    ]
+    try:
+        for camera_name, output_name in (
+            ("OverviewCamera", "overview"),
+            ("ActionCamera", "action"),
+        ):
+            camera = get_render_camera(camera_name)
+            if camera_name == "ActionCamera":
+                for label in labels:
+                    label.rotation_euler = camera.rotation_euler.copy()
+                for arrow in arrows:
+                    arrow.hide_render = True
+                for curve, _ in arrow_visibility_curves:
+                    curve.mute = True
+            render_video_camera(
+                scene,
+                camera,
+                output_directory / f"{output_name}.mp4",
+                fast_preview,
+            )
+    finally:
+        for label, rotation in original_rotations:
+            label.rotation_euler = rotation
+        for curve, mute in arrow_visibility_curves:
+            curve.mute = mute
+        scene.frame_set(previous_frame)
+        for arrow, hide_render in original_arrow_visibility:
+            arrow.hide_render = hide_render
 
 
 def get_render_camera(camera_name):
@@ -856,6 +946,28 @@ def active_locomotion_move(move, player_moves, frame=None, time_scale=1.0):
     )
 
 
+def locomotion_blend_overrides(move, player_moves):
+    if move["type"] not in ("RUN", "BACKRUN", "DRIBBLE"):
+        return None, None
+
+    move_order = (int(move["start_frame"]), int(move["order"]))
+    start = int(move["start_frame"])
+    end = int(move["end_frame"])
+    previous_move = any(
+        candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+        and (int(candidate["start_frame"]), int(candidate["order"])) < move_order
+        and 0 <= start - int(candidate["end_frame"]) <= 1
+        for candidate in player_moves
+    )
+    next_move = any(
+        candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+        and (int(candidate["start_frame"]), int(candidate["order"])) > move_order
+        and 0 <= int(candidate["start_frame"]) - end <= 1
+        for candidate in player_moves
+    )
+    return (0.0 if previous_move else None, 0.0 if next_move else None)
+
+
 def remove_generated_tracks(obj):
     if not obj.animation_data:
         return
@@ -891,6 +1003,8 @@ def add_template_nla_strip(
     speed_multiplier=1.0,
     playback_speed=1.0,
     loop=True,
+    blend_in_frames=None,
+    blend_out_frames=None,
 ):
     obj.animation_data_create()
     track = obj.animation_data.nla_tracks.new()
@@ -906,9 +1020,13 @@ def add_template_nla_strip(
         * strip.scale
     )
     duration = max(0.01, end - start)
-    blend_frames = min(8.0 / playback_speed, duration / 2)
-    strip.blend_in = blend_frames
-    strip.blend_out = blend_frames
+    default_blend_frames = min(8.0 / playback_speed, duration / 2)
+    strip.blend_in = (
+        default_blend_frames if blend_in_frames is None else blend_in_frames
+    )
+    strip.blend_out = (
+        default_blend_frames if blend_out_frames is None else blend_out_frames
+    )
     if not loop:
         strip.repeat = 1.0
         if duration < cycle_length:
@@ -1584,8 +1702,12 @@ def dashed_path_splines(points, dash_length=0.25, gap_length=0.20):
     return splines
 
 
-def animate_frame_zero_visibility(obj, visible_intervals=None):
-    changes = {0: False, 1: True}
+def animate_frame_zero_visibility(
+    obj,
+    visible_intervals=None,
+    show_at_frame_zero=True,
+):
+    changes = {0: not show_at_frame_zero, 1: True}
     intervals = sorted(
         (
             max(1, int(interval["start_frame"])),
@@ -1643,7 +1765,15 @@ def animate_player_label_position(obj, player_obj, intervals, frame_end):
     scene.frame_set(original_frame)
 
 
-def create_arrow_object(scene, name, polylines, material, line_width=0.055):
+def create_arrow_object(
+    scene,
+    name,
+    polylines,
+    material,
+    line_width=0.055,
+    visible_intervals=None,
+    show_at_frame_zero=True,
+):
     curve = bpy.data.curves.new(name + " Curve", "CURVE")
     curve.dimensions = "3D"
     curve.resolution_u = 1
@@ -1664,7 +1794,11 @@ def create_arrow_object(scene, name, polylines, material, line_width=0.055):
     scene.collection.objects.link(obj)
     obj.data.materials.append(material)
     obj["sketch_generated_arrow"] = True
-    animate_frame_zero_visibility(obj)
+    animate_frame_zero_visibility(
+        obj,
+        visible_intervals,
+        show_at_frame_zero=show_at_frame_zero,
+    )
     return obj
 
 
@@ -1747,6 +1881,11 @@ def create_frame_zero_labels(
         animate_frame_zero_visibility(text, visible_intervals)
 
     for player in players:
+        if (
+            player.get("numbered", True) is False
+            or player.get("role") == "queue"
+        ):
+            continue
         start_pose = min(
             player.get("keyframes", []),
             key=lambda key: key["frame"],
@@ -1759,7 +1898,6 @@ def create_frame_zero_labels(
         )
         label = (
             "GK" if player.get("role") == "goalkeeper"
-            else player.get("team", "") if player.get("numbered", True) is False
             else str(player["id"])
         )
         if player.get("role") == "coach":
@@ -1794,6 +1932,8 @@ def create_movement_arrows(
     selected_player_orders=None,
     selected_ball_orders=None,
     assigned=None,
+    visible_intervals=None,
+    show_at_frame_zero=True,
 ):
     scene = bpy.context.scene
     for obj in list(bpy.data.objects):
@@ -1862,6 +2002,8 @@ def create_movement_arrows(
             [*paths, *arrowhead],
             material,
             line_width,
+            visible_intervals,
+            show_at_frame_zero,
         )
 
     for move in movements:
@@ -2006,6 +2148,7 @@ def apply_exercise(
     render_mode=None,
     render_directory=None,
     video_playback_speed=VIDEO_PLAYBACK_SPEED,
+    fast_preview=False,
 ):
     exercise_path = find_exercise_file()
     with exercise_path.open("r", encoding="utf-8") as source:
@@ -2015,21 +2158,72 @@ def apply_exercise(
         raise ValueError("The selected JSON file is not a Floorball Exercise Sketch.")
     if render_mode not in (None, "top", "perspective", "images", "video"):
         raise ValueError(f"Unknown render mode: {render_mode}")
+    if fast_preview and render_mode != "video":
+        raise ValueError("Fast preview rendering is only available for complete exercise videos.")
+    timeline_speed_applied = "video_playback_speed" in exercise
     rendering = render_mode is not None
     video_rendering = render_mode in ("top", "perspective", "video")
-    if render_mode != "video":
+    if timeline_speed_applied:
+        video_playback_speed = exercise["video_playback_speed"]
+    elif render_mode != "video":
         video_playback_speed = VIDEO_PLAYBACK_SPEED
     video_playback_speed = float(video_playback_speed)
     if not math.isfinite(video_playback_speed) or not 0.1 <= video_playback_speed <= 1.0:
         raise ValueError("Video playback speed must be between 10% and 100%.")
     animation_playback_speed = video_playback_speed if video_rendering else 1.0
-    time_scale = 1.0 / animation_playback_speed if video_rendering else 1.0
-    if video_rendering:
+    time_scale = 1.0 / video_playback_speed if video_rendering else 1.0
+    if video_rendering and not timeline_speed_applied:
         stretch_exercise_timeline(exercise, time_scale)
 
     scene = bpy.context.scene
     scene.render.fps = int(exercise.get("fps", scene.render.fps))
     scene.render.fps_base = 1.0
+    intro_duration = exercise.get(
+        "label_intro_duration_seconds",
+        DEFAULT_LABEL_INTRO_DURATION_SECONDS,
+    )
+    if video_rendering and (
+        isinstance(intro_duration, bool)
+        or not isinstance(intro_duration, (int, float))
+        or not math.isfinite(intro_duration)
+        or intro_duration <= 0
+    ):
+        raise ValueError("The exercise contains an invalid label intro duration.")
+    if video_rendering:
+        delay_applied = exercise.get("label_intro_delay_applied", False)
+        if not isinstance(delay_applied, bool):
+            raise ValueError("The exercise contains an invalid label intro delay setting.")
+        if not delay_applied:
+            delay_frames = max(
+                0,
+                round(intro_duration * scene.render.fps) - 1,
+            )
+            for player in exercise.get("players", []):
+                for keyframe in player.get("keyframes", []):
+                    keyframe["frame"] += delay_frames
+            for move in exercise.get("movements", []):
+                move["start_frame"] += delay_frames
+                move["end_frame"] += delay_frames
+            for ball in exercise.get("balls") or []:
+                if "start_frame" in ball:
+                    ball["start_frame"] += delay_frames
+            for interval in exercise.get("label_intervals", []):
+                interval["start_frame"] += delay_frames
+                interval["end_frame"] += delay_frames
+            for pause in exercise.get("pause_intervals", []):
+                pause["frame"] += delay_frames
+            exercise["label_intro_delay_applied"] = True
+    label_intervals = list(exercise.get("label_intervals", []))
+    intro_label_interval = None
+    if render_mode == "video":
+        intro_label_interval = {
+            "start_frame": 1,
+            "end_frame": max(
+                1,
+                round(intro_duration * scene.render.fps) - 1,
+            ),
+        }
+        label_intervals.append(intro_label_interval)
     coordinate_system = exercise["coordinate_system"]
     width = float(coordinate_system["rink_width_m"])
     height = float(coordinate_system["rink_height_m"])
@@ -2195,8 +2389,23 @@ def apply_exercise(
         + [int(ball.get("start_frame", 1)) for ball in balls]
         + [
             int(interval["end_frame"])
-            for interval in exercise.get("label_intervals", [])
+            for interval in label_intervals
         ]
+        + [
+            int(pause["frame"])
+            for pause in exercise.get("pause_intervals", [])
+        ]
+    )
+    arrow_visible_intervals = (
+        [{
+            "start_frame": intro_label_interval["end_frame"] + 1,
+            "end_frame": max(
+                intro_label_interval["end_frame"] + 1,
+                frame_end,
+            ),
+        }]
+        if intro_label_interval is not None
+        else None
     )
     for player_id, obj in assigned.items():
         player = by_id[player_id]
@@ -2288,6 +2497,10 @@ def apply_exercise(
                             playback_speed=animation_playback_speed if rendering else 1.0,
                         )
                 continue
+            blend_in_frames, blend_out_frames = locomotion_blend_overrides(
+                move,
+                player_moves,
+            )
             add_template_nla_strip(
                 obj,
                 source_strip,
@@ -2296,6 +2509,8 @@ def apply_exercise(
                 int(move["start_frame"]),
                 int(move["end_frame"]),
                 playback_speed=animation_playback_speed if rendering else 1.0,
+                blend_in_frames=blend_in_frames,
+                blend_out_frames=blend_out_frames,
             )
         for move in player_moves:
             move_start = int(move["start_frame"])
@@ -2332,7 +2547,7 @@ def apply_exercise(
         players,
         width,
         height,
-        exercise.get("label_intervals", []),
+        label_intervals,
         assigned,
         frame_end,
     )
@@ -2345,6 +2560,8 @@ def apply_exercise(
         height,
         include_direction_arrows=render_mode != "images",
         assigned=assigned,
+        visible_intervals=arrow_visible_intervals,
+        show_at_frame_zero=intro_label_interval is None,
     )
 
     ball_template = bpy.data.objects.get("Floorball1")
@@ -2403,7 +2620,33 @@ def apply_exercise(
         output_directory = Path(render_directory)
         output_directory.mkdir(parents=True, exist_ok=True)
         if render_mode == "video":
-            render_video_cameras(scene, output_directory)
+            if fast_preview:
+                scene.render.resolution_percentage = max(
+                    1,
+                    round(
+                        scene.render.resolution_percentage
+                        * FAST_PREVIEW_RESOLUTION_SCALE
+                    ),
+                )
+                if scene.render.engine == "CYCLES":
+                    scene.cycles.samples = min(
+                        scene.cycles.samples,
+                        FAST_PREVIEW_CYCLES_SAMPLES,
+                    )
+            if not fast_preview:
+                render_still_camera(
+                    scene,
+                    get_render_camera("OverviewCamera"),
+                    output_directory / "full_exercise.png",
+                    0,
+                    show_labels=True,
+                    show_arrows=True,
+                )
+            render_video_cameras(
+                scene,
+                output_directory,
+                fast_preview=fast_preview,
+            )
         elif render_mode == "images":
             image_selections = exercise.get("image_movement_selections")
             if image_selections is None:
@@ -2476,6 +2719,7 @@ arguments = sys.argv[sys.argv.index("--") + 1:] if "--" in sys.argv else []
 render_mode = None
 render_directory = None
 video_playback_speed = VIDEO_PLAYBACK_SPEED
+fast_preview = "--fast-preview" in arguments
 if "--video-speed" in arguments:
     speed_index = arguments.index("--video-speed")
     if speed_index + 1 >= len(arguments):
@@ -2495,4 +2739,4 @@ elif "--render-animation" in arguments:
         if render_index + 1 < len(arguments)
         else None
     )
-apply_exercise(render_mode, render_directory, video_playback_speed)
+apply_exercise(render_mode, render_directory, video_playback_speed, fast_preview)

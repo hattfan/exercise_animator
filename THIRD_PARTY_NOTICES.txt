@@ -1,0 +1,6 @@
+This application uses icons from Font Awesome Free, licensed under the
+Creative Commons Attribution 4.0 International license:
+https://fontawesome.com/license/free
+
+The icons are rendered with tkfontawesome, licensed under the MIT license:
+https://github.com/israel-dryer/TkFontAwesome
