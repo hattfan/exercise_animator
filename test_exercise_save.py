@@ -7,6 +7,56 @@ from floorball_sketch import FloorballSketch
 
 
 class ExerciseSaveTests(unittest.TestCase):
+    def test_exercise_data_persists_video_text_and_queue_size(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._timed_moves = lambda: []
+        sketch._ball_move_assignments = lambda: {}
+        sketch.exercise_name_var = Mock()
+        sketch.exercise_name_var.get.return_value = "Practice"
+        sketch.goal_placement_var = Mock()
+        sketch.goal_placement_var.get.return_value = "None"
+        sketch.voice_audio_var = Mock()
+        sketch.voice_audio_var.get.return_value = ""
+        sketch.voice_intro_var = Mock()
+        sketch.voice_intro_var.get.return_value = ""
+        sketch.voice_audio_text_source = ""
+        sketch.voice_audio_text_english = ""
+        sketch.voice_intro_text_source = ""
+        sketch.voice_intro_text_english = ""
+        sketch.music_audio_var = Mock()
+        sketch.music_audio_var.get.return_value = ""
+        sketch.show_movement_numbers_var = Mock()
+        sketch.show_movement_numbers_var.get.return_value = True
+        sketch._timeline_video_speed = 60.0
+        sketch.background_path = Path("rink.png")
+        sketch.players = []
+        sketch.queues = [{
+            "id": "RQ1",
+            "team": "R",
+            "number": 1,
+            "player_count": 1,
+            "x": 0.5,
+            "y": 0.5,
+        }]
+        sketch.equipment = []
+        sketch.balls = []
+        sketch.moves = []
+        sketch.label_intervals = []
+        sketch.video_text_overlays = [{
+            "text": "Watch the pass",
+            "quadrant": "top_left",
+            "start_frame": 25,
+            "end_frame": 73,
+        }]
+        sketch.label_intro_duration_seconds = 3.0
+        sketch.label_intro_delay_applied = True
+        sketch.pause_intervals = []
+
+        exercise = sketch._exercise_data()
+
+        self.assertEqual(exercise["video_text_overlays"], sketch.video_text_overlays)
+        self.assertEqual(exercise["queues"][0]["player_count"], 1)
+
     def test_save_uses_the_exercise_json_folder_and_safe_exercise_name(self):
         sketch = FloorballSketch.__new__(FloorballSketch)
         sketch.players = [{"id": "R1"}]

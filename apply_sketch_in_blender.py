@@ -59,6 +59,9 @@ def upgrade_exercise_timeline(exercise):
     for move in exercise.get("movements", []):
         move["start_frame"] = scale_frame(move["start_frame"])
         move["end_frame"] = scale_frame(move["end_frame"])
+    for overlay in exercise.get("video_text_overlays", []):
+        overlay["start_frame"] = scale_frame(overlay["start_frame"])
+        overlay["end_frame"] = scale_frame(overlay["end_frame"])
     exercise["version"] = TIMELINE_SCALE_VERSION
 
 
@@ -75,6 +78,9 @@ def stretch_exercise_timeline(exercise, scale):
     for move in exercise.get("movements", []):
         move["start_frame"] = scale_frame(move["start_frame"])
         move["end_frame"] = scale_frame(move["end_frame"])
+    for overlay in exercise.get("video_text_overlays", []):
+        overlay["start_frame"] = scale_frame(overlay["start_frame"])
+        overlay["end_frame"] = scale_frame(overlay["end_frame"])
 
 
 def find_exercise_file():
@@ -101,7 +107,7 @@ QUEUE_OBJECT_PREFIXES = {
     "B": "BlueQueue",
     "Y": "YellowQueue",
 }
-UNNUMBERED_PLAYER_OBJECTS = {
+QUEUE_IDLE_PLAYER_OBJECTS = {
     "R": "RedIdlePlayer",
     "B": "BlueIdlePlayer",
 }
@@ -654,6 +660,7 @@ def render_still_camera(
     frame,
     show_labels=True,
     show_arrows=False,
+    orient_labels_to_camera=False,
     visible_player_ids=None,
     player_objects=None,
 ):
@@ -687,6 +694,11 @@ def render_still_camera(
         for obj in scene.objects
         if obj.get("sketch_generated_frame0_label")
     ]
+    label_rotation_states = [
+        (obj, obj.rotation_euler.copy())
+        for obj, _visible_shadow in label_shadow_states
+        if orient_labels_to_camera and obj.type == "MESH"
+    ]
     label_collection_states = [
         (obj, tuple(obj.users_collection))
         for obj, _ in label_shadow_states
@@ -695,14 +707,18 @@ def render_still_camera(
     try:
         for marker, _ in camera_markers:
             marker.camera = camera
-        if show_arrows:
-            for curve, _ in arrow_visibility_curves:
-                curve.mute = True
+        for curve, _ in arrow_visibility_curves:
+            curve.mute = True
         scene.frame_set(frame)
         scene.camera = camera
         if show_arrows:
             for obj, _ in arrow_visibility_states:
                 obj.hide_render = False
+        else:
+            for obj, _ in arrow_visibility_states:
+                obj.hide_render = True
+        for label, _rotation in label_rotation_states:
+            label.rotation_euler = camera.rotation_euler.copy()
         if visible_player_ids is not None:
             visible_player_ids = set(visible_player_ids)
             for player_id, root in (player_objects or {}).items():
@@ -731,6 +747,8 @@ def render_still_camera(
             obj.visible_shadow = visible_shadow
         for obj, visible_shadow in label_shadow_states:
             obj.visible_shadow = visible_shadow
+        for label, rotation in label_rotation_states:
+            label.rotation_euler = rotation
         for obj, collections in label_collection_states:
             for collection in collections:
                 collection.objects.link(obj)
@@ -1922,6 +1940,92 @@ def create_frame_zero_labels(
         )
 
 
+def create_video_text_overlays(overlays):
+    if not overlays:
+        return
+
+    scene = bpy.context.scene
+    for obj in list(bpy.data.objects):
+        if obj.get("sketch_generated_video_text"):
+            curve = obj.data if obj.type == "FONT" else None
+            bpy.data.objects.remove(obj, do_unlink=True)
+            if curve is not None and curve.users == 0:
+                bpy.data.curves.remove(curve)
+
+    material = bpy.data.materials.new("Sketch Video Text")
+    material.diffuse_color = (1.0, 1.0, 1.0, 1.0)
+    material.use_nodes = True
+    nodes = material.node_tree.nodes
+    nodes.clear()
+    emission = nodes.new("ShaderNodeEmission")
+    output = nodes.new("ShaderNodeOutputMaterial")
+    material.node_tree.links.new(
+        emission.outputs["Emission"],
+        output.inputs["Surface"],
+    )
+
+    for overlay_index, overlay in enumerate(overlays, start=1):
+        for camera_name in ("OverviewCamera", "ActionCamera"):
+            camera = get_render_camera(camera_name)
+            distance = max(0.5, float(camera.data.clip_start) * 2.0)
+            view_frame = camera.data.view_frame(scene=scene)
+            normalized_x = [vertex.x / abs(vertex.z) for vertex in view_frame]
+            normalized_y = [vertex.y / abs(vertex.z) for vertex in view_frame]
+            left = min(normalized_x) * distance
+            right = max(normalized_x) * distance
+            bottom = min(normalized_y) * distance
+            top = max(normalized_y) * distance
+            margin_x = (right - left) * 0.05
+            margin_y = (top - bottom) * 0.06
+            quadrant = overlay["quadrant"]
+            align_x = "LEFT" if quadrant.endswith("left") else "RIGHT"
+            align_y = "TOP_BASELINE" if quadrant.startswith("top") else "BOTTOM_BASELINE"
+            x = left + margin_x if align_x == "LEFT" else right - margin_x
+            y = top - margin_y if quadrant.startswith("top") else bottom + margin_y
+
+            text_data = bpy.data.curves.new(
+                f"Sketch Video Text {overlay_index} {camera_name}",
+                "FONT",
+            )
+            text_data.body = overlay["text"]
+            text_data.align_x = align_x
+            text_data.align_y = align_y
+            text_data.size = (top - bottom) * 0.045
+            text_obj = bpy.data.objects.new(text_data.name, text_data)
+            scene.collection.objects.link(text_obj)
+            text_obj.parent = camera
+            text_obj.location = (x, y, -distance)
+            text_obj.data.materials.append(material)
+            text_obj["sketch_generated_video_text"] = True
+
+            start_frame = int(overlay["start_frame"])
+            end_frame = int(overlay["end_frame"])
+            text_obj.hide_render = True
+            text_obj.keyframe_insert(data_path="hide_render", frame=0)
+            if start_frame > 1:
+                text_obj.keyframe_insert(
+                    data_path="hide_render",
+                    frame=start_frame - 1,
+                )
+            text_obj.hide_render = False
+            text_obj.keyframe_insert(
+                data_path="hide_render",
+                frame=start_frame,
+            )
+            text_obj.hide_render = True
+            text_obj.keyframe_insert(
+                data_path="hide_render",
+                frame=end_frame,
+            )
+            for curve in action_fcurves(
+                text_obj.animation_data.action,
+                text_obj.animation_data,
+            ):
+                if curve.data_path == "hide_render":
+                    for keyframe in curve.keyframe_points:
+                        keyframe.interpolation = "CONSTANT"
+
+
 def create_movement_arrows(
     movements,
     players,
@@ -2210,6 +2314,9 @@ def apply_exercise(
             for interval in exercise.get("label_intervals", []):
                 interval["start_frame"] += delay_frames
                 interval["end_frame"] += delay_frames
+            for overlay in exercise.get("video_text_overlays", []):
+                overlay["start_frame"] += delay_frames
+                overlay["end_frame"] += delay_frames
             for pause in exercise.get("pause_intervals", []):
                 pause["frame"] += delay_frames
             exercise["label_intro_delay_applied"] = True
@@ -2304,26 +2411,16 @@ def apply_exercise(
             and player.get("numbered", True) is False
         ]
         if unnumbered_players:
-            template_name = UNNUMBERED_PLAYER_OBJECTS.get(team)
-            if template_name:
-                template = bpy.data.objects.get(template_name)
-                if template is None or template.type != "ARMATURE":
-                    raise ValueError(
-                        f"Could not find armature {template_name!r} in the Blender template "
-                        f"for unnumbered player {unnumbered_players[0]['id']}."
-                    )
-            else:
-                template = (
-                    numbered_players[0]
-                    if numbered_players
-                    else queued_players[0] if queued_players
-                    else None
-                )
-            if template is None:
+            template = (
+                numbered_players[0]
+                if numbered_players
+                else bpy.data.objects.get(numbered_prefix + "1")
+            )
+            if template is None or template.type != "ARMATURE":
                 raise ValueError(
                     f"Could not find a {TEAM_NAMES[team]} player armature in the Blender template "
                     f"for unnumbered player {unnumbered_players[0]['id']}. "
-                    f"Add an armature named {numbered_prefix}1."
+                    f"Add an armature named {numbered_prefix}1 with its NLA strips."
                 )
             for player in unnumbered_players:
                 assigned[player["id"]] = duplicate_player(
@@ -2366,17 +2463,32 @@ def apply_exercise(
         team = queue.get("team")
         if team not in ("R", "B"):
             raise ValueError(f"Queue {queue['id']} has an invalid team.")
-        templates = queued_player_objects(team)
-        if not templates:
-            color = TEAM_NAMES[team]
-            raise ValueError(f"Could not find any {color} queue armatures in the Blender template.")
-        source_center = sum((obj.matrix_world.translation for obj in templates), Vector()) / len(templates)
+        player_count = queue.get("player_count", 3)
+        if (
+            isinstance(player_count, bool)
+            or not isinstance(player_count, int)
+            or player_count not in (1, 3)
+        ):
+            raise ValueError(
+                f"Queue {queue['id']} has an invalid player count; expected 1 or 3."
+            )
+        template_name = QUEUE_IDLE_PLAYER_OBJECTS[team]
+        template = bpy.data.objects.get(template_name)
+        if template is None or template.type != "ARMATURE":
+            raise ValueError(
+                f"Could not find armature {template_name!r} in the Blender template "
+                f"for queue {queue['id']}."
+            )
         target = world_position((float(queue["x"]), float(queue["y"])), width, height)
         heading = math.radians(float(queue.get("facing_degrees", 0.0)))
-        for template in templates:
-            duplicate = duplicate_queue_member(template, queue["id"])
-            offset = template.matrix_world.translation - source_center
-            offset.rotate(Euler((0.0, 0.0, heading)))
+        direction = Vector((math.cos(heading), math.sin(heading), 0.0))
+        spacing = 0.9
+        for index in range(player_count):
+            duplicate = duplicate_queue_member(
+                template,
+                f"{queue['id']}.{index + 1}",
+            )
+            offset = direction * ((index - (player_count - 1) / 2) * spacing)
             duplicate.location = target + offset
             duplicate.rotation_mode = "XYZ"
             duplicate.rotation_euler.z = heading + math.pi / 2
@@ -2390,6 +2502,10 @@ def apply_exercise(
         + [
             int(interval["end_frame"])
             for interval in label_intervals
+        ]
+        + [
+            int(overlay["end_frame"])
+            for overlay in exercise.get("video_text_overlays", [])
         ]
         + [
             int(pause["frame"])
@@ -2552,6 +2668,9 @@ def apply_exercise(
         frame_end,
     )
 
+    if render_mode == "video":
+        create_video_text_overlays(exercise.get("video_text_overlays", []))
+
     create_movement_arrows(
         movements,
         players,
@@ -2654,8 +2773,8 @@ def apply_exercise(
             if not isinstance(image_selections, list) or not image_selections:
                 raise ValueError("At least one image movement selection is required.")
             image_views = (
-                ("OverviewCamera", "top_view", True),
-                ("ActionCamera", "action_view", False),
+                ("OverviewCamera", "overview", True, True, False),
+                ("ActionCamera", "perspective", True, False, True),
             )
             for image_index, image_selection in enumerate(image_selections, start=1):
                 selected_players = None
@@ -2692,13 +2811,21 @@ def apply_exercise(
                     if len(image_selections) > 1
                     else ""
                 )
-                for camera_name, image_name, show_labels in image_views:
+                for (
+                    camera_name,
+                    image_name,
+                    show_labels,
+                    show_arrows,
+                    orient_labels_to_camera,
+                ) in image_views:
                     render_still_camera(
                         scene,
                         get_render_camera(camera_name),
                         output_directory / f"{filename_prefix}{image_name}.png",
                         0,
                         show_labels=show_labels,
+                        show_arrows=show_arrows,
+                        orient_labels_to_camera=orient_labels_to_camera,
                         visible_player_ids=selected_players,
                         player_objects=assigned,
                     )

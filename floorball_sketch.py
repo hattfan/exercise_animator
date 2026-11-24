@@ -166,6 +166,58 @@ def _insert_video_pauses(video_clip, pause_intervals, moviepy):
     return moviepy.concatenate_videoclips(segments, method="compose")
 
 
+def _image_region_bounds(selection):
+    """Return a generated-image crop as left, top, right, bottom fractions."""
+    selection = selection or {}
+    region = selection.get("court_region", "full")
+    if region == "full":
+        return 0.0, 0.0, 1.0, 1.0
+    if region == "left_half":
+        return 0.0, 0.0, 0.5, 1.0
+    if region == "quarter":
+        quadrants = {
+            "top_left": (0.0, 0.0, 0.5, 0.5),
+            "top_right": (0.5, 0.0, 1.0, 0.5),
+            "bottom_left": (0.0, 0.5, 0.5, 1.0),
+            "bottom_right": (0.5, 0.5, 1.0, 1.0),
+        }
+        quadrant = selection.get("court_quadrant", "bottom_left")
+        if quadrant in quadrants:
+            return quadrants[quadrant]
+    raise ValueError("Invalid image court region selection.")
+
+
+def _crop_generated_image(image_path, selection):
+    bounds = _image_region_bounds(selection)
+    if bounds == (0.0, 0.0, 1.0, 1.0):
+        return
+    with Image.open(image_path) as image:
+        width, height = image.size
+        left, top, right, bottom = bounds
+        crop = image.crop((
+            round(left * width),
+            round(top * height),
+            round(right * width),
+            round(bottom * height),
+        ))
+        image_format = image.format or "PNG"
+    crop.save(image_path, format=image_format)
+
+
+def _movement_arrow_orders_completed_by_frame(movements, frame):
+    player_orders = set()
+    ball_orders = set()
+    for move in movements:
+        if move["type"] == "ROTATE" or int(move["end_frame"]) > frame:
+            continue
+        order = int(move["order"])
+        if move["type"] not in ("PASS", "SHOT"):
+            player_orders.add(order)
+        if move["type"] in ("PASS", "DRIBBLE", "SHOT"):
+            ball_orders.add(order)
+    return player_orders, ball_orders
+
+
 def _compose_exercise_video(
     render_directory,
     exercise_name,
@@ -328,6 +380,13 @@ def upgrade_exercise_timeline(exercise):
             continue
         move["start_frame"] = scale_frame(move["start_frame"])
         move["end_frame"] = scale_frame(move["end_frame"])
+    for overlay in exercise.get("video_text_overlays", []):
+        if not isinstance(overlay, dict):
+            continue
+        if "start_frame" in overlay:
+            overlay["start_frame"] = scale_frame(overlay["start_frame"])
+        if "end_frame" in overlay:
+            overlay["end_frame"] = scale_frame(overlay["end_frame"])
     exercise["version"] = TIMELINE_SCALE_VERSION
 
 
@@ -346,6 +405,9 @@ def _shift_exercise_activity(exercise, frame_offset):
     for interval in exercise.get("label_intervals", []):
         interval["start_frame"] += frame_offset
         interval["end_frame"] += frame_offset
+    for overlay in exercise.get("video_text_overlays", []):
+        overlay["start_frame"] += frame_offset
+        overlay["end_frame"] += frame_offset
     for pause in exercise.get("pause_intervals", []):
         pause["frame"] += frame_offset
 
@@ -416,6 +478,7 @@ class FloorballSketch:
         self.balls = []
         self.moves = []
         self.label_intervals = []
+        self.video_text_overlays = []
         self.label_intro_duration_seconds = LABEL_INTRO_DURATION_SECONDS
         self.label_intro_delay_applied = True
         self.pause_intervals = []
@@ -456,6 +519,7 @@ class FloorballSketch:
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
         self.selected_timeline_label_interval = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         self.timeline_speed_var = tk.DoubleVar(value=1.0)
         self._timeline_video_speed = 60.0
@@ -798,9 +862,9 @@ class FloorballSketch:
             "add_C": ttk.Button(toolbar, text="Add coach", style="Tool.TButton",
                                 command=lambda: self._set_mode("add_C")),
             "add_QR": ttk.Button(toolbar, text="Add red queue", style="Tool.TButton",
-                                 command=lambda: self._set_mode("add_QR")),
+                                 command=lambda: self._show_queue_size_menu("R")),
             "add_QB": ttk.Button(toolbar, text="Add blue queue", style="Tool.TButton",
-                                 command=lambda: self._set_mode("add_QB")),
+                                 command=lambda: self._show_queue_size_menu("B")),
             "select": ttk.Button(toolbar, text="Select", style="Tool.TButton",
                                  command=lambda: self._set_mode("select")),
         }
@@ -842,6 +906,24 @@ class FloorballSketch:
                 label=team_name.title(),
                 command=lambda team=team: self._set_mode("add_U" + team),
             )
+        self.queue_size_menu = tk.Menu(
+            self.root,
+            tearoff=False,
+            background="#303640",
+            foreground="#f2f4f8",
+            activebackground="#465365",
+            activeforeground="#ffffff",
+        )
+        self.queue_size_menu.add_command(
+            label="1 player",
+            command=lambda: self._set_queue_size(1),
+        )
+        self.queue_size_menu.add_command(
+            label="3 players",
+            command=lambda: self._set_queue_size(3),
+        )
+        self.queue_size_team = None
+        self.queue_player_count = 3
         for button_mode, button in self.mode_buttons.items():
             if button_mode not in ("add_QR", "add_QB"):
                 button.pack(side="left", padx=3)
@@ -1131,8 +1213,32 @@ class FloorballSketch:
         self.player_visibility_canvas.bind("<Configure>", lambda _event: self._draw_visibility_icons())
         self.player_visibility_canvas.bind("<Button-1>", self._toggle_visibility_icon)
 
-        timeline_controls = ttk.Frame(timeline_header)
-        timeline_controls.pack(side="right")
+        timeline_controls_view = ttk.Frame(timeline_panel)
+        timeline_controls_view.pack(fill="x", pady=(0, 4))
+        timeline_controls_canvas = tk.Canvas(
+            timeline_controls_view,
+            height=34,
+            background="#20242b",
+            highlightthickness=0,
+        )
+        timeline_controls_scroll = ttk.Scrollbar(
+            timeline_controls_view,
+            orient="horizontal",
+            command=timeline_controls_canvas.xview,
+        )
+        timeline_controls_canvas.configure(xscrollcommand=timeline_controls_scroll.set)
+        timeline_controls_canvas.pack(fill="x")
+        timeline_controls_scroll.pack(fill="x")
+        timeline_controls = ttk.Frame(timeline_controls_canvas)
+        timeline_controls_canvas.create_window(
+            (0, 0), window=timeline_controls, anchor="nw"
+        )
+        timeline_controls.bind(
+            "<Configure>",
+            lambda _event: timeline_controls_canvas.configure(
+                scrollregion=timeline_controls_canvas.bbox("all")
+            ),
+        )
         ttk.Button(
             timeline_controls,
             text="−",
@@ -1152,6 +1258,18 @@ class FloorballSketch:
             text="← Ripple edit",
             variable=self.timeline_ripple_var,
             style="Dark.TCheckbutton",
+        ).pack(side="left", padx=(0, 8))
+        ttk.Button(
+            timeline_controls,
+            text="Hide arrows up to playhead",
+            style="Tool.TButton",
+            command=self._hide_arrows_up_to_playhead,
+        ).pack(side="left", padx=(0, 4))
+        ttk.Button(
+            timeline_controls,
+            text="Unhide all arrows",
+            style="Tool.TButton",
+            command=self._unhide_all_arrows,
         ).pack(side="left", padx=(0, 8))
         ttk.Label(
             timeline_controls,
@@ -1204,6 +1322,12 @@ class FloorballSketch:
             text="Insert pause",
             style="Compact.Tool.TButton",
             command=self._insert_timeline_pause,
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            frame_scrubber,
+            text="Add video text",
+            style="Compact.Tool.TButton",
+            command=self._add_video_text,
         ).pack(side="left", padx=3)
         self.sound_preview_button = ttk.Button(
             frame_scrubber,
@@ -1621,19 +1745,19 @@ class FloorballSketch:
         dialog = tk.Toplevel(self.root)
         dialog.title("Choose arrows for generated images")
         dialog.transient(self.root)
-        dialog.geometry("900x620")
-        dialog.minsize(700, 400)
+        dialog.geometry("920x680")
+        dialog.minsize(720, 500)
 
         content = ttk.Frame(dialog, padding=12)
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
             text=(
-                "Choose which players and movement or ball paths to include in each image. "
-                "The same selection is used for both generated views."
+                "Click arrows to include or remove them. Choose a court area for the "
+                "overview image; the perspective image remains full."
             ),
-            wraplength=860,
-        ).pack(anchor="w", pady=(0, 8))
+            wraplength=880,
+        ).pack(anchor="w", pady=(0, 10))
 
         players = sorted(
             self.players,
@@ -1654,8 +1778,7 @@ class FloorballSketch:
             for player in players
         }
         player_by_order = {
-            int(move["order"]): move["player"]
-            for move in self.moves
+            int(move["order"]): move["player"] for move in self.moves
         }
 
         def make_image_state():
@@ -1674,135 +1797,96 @@ class FloorballSketch:
                     for move in self.moves
                     if move["type"] in ("PASS", "DRIBBLE", "SHOT")
                 },
+                "court_region": "full",
+                "court_quadrant": "bottom_left",
             }
 
         image_states = [make_image_state()]
-        table_frame = ttk.Frame(content)
-        table_frame.pack(fill="both", expand=True)
-        table_canvas = tk.Canvas(
-            table_frame,
+        current_image = tk.IntVar(value=0)
+        region_var = tk.StringVar(value="Full court")
+        quadrant_var = tk.StringVar(value="Bottom-left")
+
+        selectors = ttk.Frame(content)
+        selectors.pack(fill="x", pady=(0, 8))
+        ttk.Label(selectors, text="Court area:").pack(side="left")
+        region_combo = ttk.Combobox(
+            selectors,
+            textvariable=region_var,
+            values=("Full court", "Left half court", "Quarter court"),
+            state="readonly",
+            width=20,
+        )
+        region_combo.pack(side="left", padx=(6, 12))
+        ttk.Label(selectors, text="Quadrant:").pack(side="left")
+        quadrant_combo = ttk.Combobox(
+            selectors,
+            textvariable=quadrant_var,
+            values=("Top-left", "Top-right", "Bottom-left", "Bottom-right"),
+            state="readonly",
+            width=16,
+        )
+        quadrant_combo.pack(side="left", padx=6)
+
+        preview = tk.Canvas(
+            content,
+            height=390,
             background="#20242b",
             highlightthickness=0,
         )
-        vertical_scrollbar = ttk.Scrollbar(
-            table_frame, orient="vertical", command=table_canvas.yview
-        )
-        horizontal_scrollbar = ttk.Scrollbar(
-            table_frame, orient="horizontal", command=table_canvas.xview
-        )
-        table_canvas.configure(
-            xscrollcommand=horizontal_scrollbar.set,
-            yscrollcommand=vertical_scrollbar.set,
-        )
-        table_canvas.grid(row=0, column=0, sticky="nsew")
-        vertical_scrollbar.grid(row=0, column=1, sticky="ns")
-        horizontal_scrollbar.grid(row=1, column=0, sticky="ew")
-        table_frame.grid_rowconfigure(0, weight=1)
-        table_frame.grid_columnconfigure(0, weight=1)
-        table = ttk.Frame(table_canvas)
-        table_window = table_canvas.create_window((0, 0), window=table, anchor="nw")
-        table.bind(
-            "<Configure>",
-            lambda _event: table_canvas.configure(scrollregion=table_canvas.bbox("all")),
-        )
+        preview.pack(fill="both", expand=True)
 
-        def rebuild_table():
-            for widget in table.winfo_children():
-                widget.destroy()
-            child_controls = {}
-
-            def update_child_controls(image_index, player_id):
-                enabled = image_states[image_index]["players"][player_id].get()
-                for checkbox in child_controls.get((image_index, player_id), []):
-                    checkbox.configure(state="normal" if enabled else "disabled")
-
-            ttk.Label(table, text="Player / movement / ball path").grid(
-                row=0, column=0, sticky="w", padx=6, pady=4
-            )
-            for image_index in range(len(image_states)):
-                ttk.Label(table, text=f"Image {image_index + 1}").grid(
-                    row=0, column=image_index + 1, padx=12, pady=4
-                )
-
-            row_index = 1
-            for player in players:
-                player_id = player["id"]
-                for image_index, image_state in enumerate(image_states):
-                    variable = image_state["players"][player_id]
-                    ttk.Checkbutton(
-                        table,
-                        variable=variable,
-                        command=lambda image_index=image_index, player_id=player_id:
-                            update_child_controls(image_index, player_id),
-                    ).grid(row=row_index, column=image_index + 1, padx=12, pady=2)
-                ttk.Label(
-                    table,
-                    text=player_id,
-                    font=("Segoe UI", 9, "bold"),
-                ).grid(row=row_index, column=0, sticky="w", padx=6, pady=(6, 2))
-                row_index += 1
-
-                for move in movements_by_player[player_id]:
-                    move_order = int(move["order"])
-                    move_type = move["type"]
-                    receiver = move.get("receiver")
-                    arrow_rows = []
-                    if move_type not in ("PASS", "SHOT"):
-                        arrow_rows.append(
-                            ("player_orders", f"  Movement #{move_order} · {move_type.title()}")
-                        )
-                    if move_type in ("PASS", "DRIBBLE", "SHOT"):
-                        ball_label = f"  Ball path #{move_order} · {move_type.title()}"
-                        if receiver:
-                            ball_label += f" → {receiver}"
-                        arrow_rows.append(("ball_orders", ball_label))
-                    if not arrow_rows:
-                        arrow_rows.append(
-                            ("player_orders", f"  Movement #{move_order} · {move_type.title()}")
-                        )
-
-                    for state_key, label in arrow_rows:
-                        ttk.Label(table, text=label).grid(
-                            row=row_index, column=0, sticky="w", padx=6, pady=1
-                        )
-                        for image_index, image_state in enumerate(image_states):
-                            variable = image_state[state_key].get(move_order)
-                            if variable is None:
-                                continue
-                            checkbox = ttk.Checkbutton(table, variable=variable)
-                            checkbox.grid(
-                                row=row_index,
-                                column=image_index + 1,
-                                padx=12,
-                                pady=1,
-                            )
-                            child_controls.setdefault(
-                                (image_index, player_id), []
-                            ).append(checkbox)
-                        row_index += 1
-
-            for image_index, image_state in enumerate(image_states):
-                for player in players:
-                    player_id = player["id"]
-                    enabled = player_id in image_state["players"] and image_state["players"][player_id].get()
-                    for checkbox in child_controls.get((image_index, player_id), []):
-                        checkbox.configure(state="normal" if enabled else "disabled")
-
-            table_canvas.configure(scrollregion=table_canvas.bbox("all"))
-
-        rebuild_table()
+        player_controls = ttk.Frame(content)
+        player_controls.pack(fill="x", pady=(8, 0))
 
         image_controls = ttk.Frame(content)
         image_controls.pack(fill="x", pady=(8, 0))
+        image_selector = ttk.Combobox(
+            image_controls,
+            state="readonly",
+            width=12,
+        )
+        image_selector.pack(side="left", padx=(0, 8))
 
         def add_image():
             image_states.append(make_image_state())
-            rebuild_table()
+            current_image.set(len(image_states) - 1)
+            refresh_image_controls()
 
         def remove_image():
             if len(image_states) > 1:
-                image_states.pop()
-                rebuild_table()
+                removed_index = current_image.get()
+                image_states.pop(removed_index)
+                current_image.set(min(removed_index, len(image_states) - 1))
+                refresh_image_controls()
+
+        def refresh_image_controls():
+            image_selector.configure(
+                values=tuple(f"Image {index + 1}" for index in range(len(image_states)))
+            )
+            image_selector.current(current_image.get())
+            for widget in player_controls.winfo_children():
+                widget.destroy()
+            image_state = image_states[current_image.get()]
+            ttk.Label(player_controls, text="Players:").pack(side="left", padx=(0, 6))
+            for player in players:
+                player_id = player["id"]
+                ttk.Checkbutton(
+                    player_controls,
+                    text=player_id,
+                    variable=image_state["players"][player_id],
+                    command=draw_preview,
+                ).pack(side="left", padx=2)
+            update_region_controls()
+            draw_preview()
+
+        def select_image(_event=None):
+            selected = image_selector.current()
+            if selected >= 0:
+                current_image.set(selected)
+                update_region_controls()
+                draw_preview()
+
+        image_selector.bind("<<ComboboxSelected>>", select_image)
 
         ttk.Button(
             image_controls,
@@ -1812,66 +1896,242 @@ class FloorballSketch:
         ).pack(side="left")
         ttk.Button(
             image_controls,
-            text="Remove last image",
+            text="Remove image",
             style="Tool.TButton",
             command=remove_image,
         ).pack(side="left", padx=(6, 0))
 
-        select_controls = ttk.Frame(content)
-        select_controls.pack(fill="x", pady=(8, 0))
-
         def set_all(value):
-            for image_state in image_states:
-                for state_key in ("players", "player_orders", "ball_orders"):
-                    for variable in image_state[state_key].values():
-                        variable.set(value)
-            rebuild_table()
+            image_state = image_states[current_image.get()]
+            for variable in image_state["players"].values():
+                variable.set(value)
+            for state_key in ("player_orders", "ball_orders"):
+                for variable in image_state[state_key].values():
+                    variable.set(value)
+            draw_preview()
 
         ttk.Button(
-            select_controls,
+            image_controls,
             text="Select all",
             style="Tool.TButton",
             command=lambda: set_all(True),
-        ).pack(side="left")
+        ).pack(side="left", padx=(12, 0))
         ttk.Button(
-            select_controls,
+            image_controls,
             text="Clear all",
             style="Tool.TButton",
             command=lambda: set_all(False),
         ).pack(side="left", padx=(6, 0))
         ttk.Button(
-            select_controls,
+            image_controls,
             text="Cancel",
             style="Tool.TButton",
             command=dialog.destroy,
         ).pack(side="right")
 
+        def selected_region():
+            region = region_var.get()
+            if region == "Left half court":
+                return "left_half", None
+            if region == "Quarter court":
+                return "quarter", quadrant_var.get().lower().replace("-", "_")
+            return "full", None
+
+        def update_region_controls(_event=None):
+            image_state = image_states[current_image.get()]
+            region = image_state.get("court_region", "full")
+            region_var.set({
+                "full": "Full court",
+                "left_half": "Left half court",
+                "quarter": "Quarter court",
+            }.get(region, "Full court"))
+            quadrant = image_state.get("court_quadrant", "bottom_left")
+            quadrant_var.set(quadrant.replace("_", "-").title())
+            quadrant_combo.configure(
+                state="readonly" if region == "quarter" else "disabled"
+            )
+
+        def apply_region(_event=None):
+            region, quadrant = selected_region()
+            image_state = image_states[current_image.get()]
+            image_state["court_region"] = region
+            if quadrant:
+                image_state["court_quadrant"] = quadrant
+            draw_preview()
+
+        region_combo.bind("<<ComboboxSelected>>", apply_region)
+        quadrant_combo.bind("<<ComboboxSelected>>", apply_region)
+
+        def draw_preview(_event=None):
+            image_state = image_states[current_image.get()]
+            preview.delete("all")
+            width = max(1, preview.winfo_width())
+            height = max(1, preview.winfo_height())
+            margin = 30
+            court_width = max(1, width - margin * 2)
+            court_height = court_width * RINK_HEIGHT_M / RINK_WIDTH_M
+            if court_height > height - 2 * margin:
+                court_height = max(1, height - 2 * margin)
+                court_width = court_height * RINK_WIDTH_M / RINK_HEIGHT_M
+            x0 = (width - court_width) / 2
+            y0 = (height - court_height) / 2
+            x1, y1 = x0 + court_width, y0 + court_height
+            region, quadrant = selected_region()
+            crop_selection = {
+                "court_region": region,
+                "court_quadrant": quadrant or "bottom_left",
+            }
+            left, top, right, bottom = _image_region_bounds(crop_selection)
+
+            def screen_point(point):
+                return (
+                    x0 + point[0] * court_width,
+                    y1 - point[1] * court_height,
+                )
+
+            preview.create_rectangle(
+                x0, y0, x1, y1, fill="#397444", outline="#e6e9ed", width=2
+            )
+            preview.create_line(
+                (x0 + x1) / 2, y0, (x0 + x1) / 2, y1,
+                fill="#d9e7dc", width=2,
+            )
+            preview.create_oval(
+                (x0 + x1) / 2 - 22, (y0 + y1) / 2 - 22,
+                (x0 + x1) / 2 + 22, (y0 + y1) / 2 + 22,
+                outline="#d9e7dc", width=2,
+            )
+            highlight = (
+                x0 + left * court_width,
+                y0 + top * court_height,
+                x0 + right * court_width,
+                y0 + bottom * court_height,
+            )
+            preview.create_rectangle(
+                *highlight,
+                fill="#f3dc58",
+                stipple="gray50",
+                outline="#ffe873",
+                width=3,
+            )
+
+            for player in players:
+                player_id = player["id"]
+                if not image_state["players"][player_id].get():
+                    continue
+                point = screen_point((player["x"], player["y"]))
+                color = PLAYER_TEAM_COLORS.get(player.get("team"), "#d94a4a")
+                preview.create_oval(
+                    point[0] - 7, point[1] - 7, point[0] + 7, point[1] + 7,
+                    fill=color, outline="white", width=1,
+                )
+                preview.create_text(
+                    point[0], point[1], text=str(player.get("number", "")),
+                    fill="white", font=("Segoe UI", 8, "bold"),
+                )
+
+            for player in players:
+                player_id = player["id"]
+                if not image_state["players"][player_id].get():
+                    continue
+                for move in movements_by_player[player_id]:
+                    order = int(move["order"])
+                    move_type = move["type"]
+                    if (
+                        move_type == "ROTATE"
+                        or not move.get("show_path", True)
+                        or not player.get("show_paths", True)
+                    ):
+                        continue
+                    paths = []
+                    if move_type not in ("PASS", "SHOT"):
+                        paths.append(("player_orders", order, move["points"]))
+                    if move_type in ("PASS", "DRIBBLE", "SHOT"):
+                        path_points = move["points"]
+                        if move_type == "SHOT" and len(path_points) >= 2:
+                            path_points = [path_points[0], path_points[-1]]
+                        paths.append(("ball_orders", order, path_points))
+                    for state_key, move_order, path in paths:
+                        if len(path) < 2:
+                            continue
+                        enabled = image_state[state_key][move_order].get()
+                        color = (
+                            "#f0529c" if move_type == "SHOT"
+                            else "#ffd34e" if state_key == "ball_orders"
+                            else PLAYER_TEAM_COLORS.get(
+                                next(
+                                    (item.get("team") for item in players
+                                     if item["id"] == player_id),
+                                    None,
+                                ),
+                                "#f4f4f4",
+                            )
+                        )
+                        tag = f"arrow_{state_key}_{move_order}"
+                        coords = [
+                            coordinate
+                            for point in path
+                            for coordinate in screen_point(point)
+                        ]
+                        preview.create_line(
+                            *coords,
+                            fill=color if enabled else "#64706a",
+                            width=3 if enabled else 1,
+                            dash=(
+                                (6, 4) if state_key == "ball_orders" and enabled
+                                else (3, 4) if not enabled
+                                else None
+                            ),
+                            arrow=tk.LAST if enabled else tk.NONE,
+                            arrowshape=(12, 14, 5),
+                            tags=("selectable_arrow", tag),
+                        )
+                        preview.tag_bind(
+                            tag,
+                            "<Button-1>",
+                            lambda _event, state_key=state_key, move_order=move_order:
+                                toggle_arrow(state_key, move_order),
+                        )
+            preview.create_text(
+                width / 2,
+                height - 12,
+                text=f"{region_var.get()} — solid arrows selected, faded paths excluded",
+                fill="white",
+                font=("Segoe UI", 9),
+            )
+
+        def toggle_arrow(state_key, move_order):
+            variable = image_states[current_image.get()][state_key][move_order]
+            variable.set(not variable.get())
+            draw_preview()
+
+        preview.bind("<Configure>", draw_preview)
+
+        select_controls = ttk.Frame(content)
+        select_controls.pack(fill="x", pady=(8, 0))
+
         def generate():
             selection = []
             for image_state in image_states:
-                def player_included(order):
-                    player_id = player_by_order.get(order)
-                    return (
-                        player_id in image_state["players"]
-                        and image_state["players"][player_id].get()
-                    )
-
+                included_players = [
+                    player_id for player_id, variable in image_state["players"].items()
+                    if variable.get()
+                ]
+                included_player_set = set(included_players)
                 selection.append({
-                    "players": [
-                        player_id
-                        for player_id, variable in image_state["players"].items()
-                        if variable.get()
-                    ],
+                    "players": included_players,
                     "player_orders": [
                         order
                         for order, variable in image_state["player_orders"].items()
-                        if variable.get() and player_included(order)
+                        if variable.get() and player_by_order.get(order) in included_player_set
                     ],
                     "ball_orders": [
                         order
                         for order, variable in image_state["ball_orders"].items()
-                        if variable.get() and player_included(order)
+                        if variable.get() and player_by_order.get(order) in included_player_set
                     ],
+                    "court_region": image_state.get("court_region", "full"),
+                    "court_quadrant": image_state.get("court_quadrant", "bottom_left"),
                 })
             dialog.destroy()
             self._launch_blender(
@@ -1879,6 +2139,7 @@ class FloorballSketch:
                 image_movement_selection=selection,
             )
 
+        refresh_image_controls()
         ttk.Button(
             select_controls,
             text="Generate images",
@@ -2737,6 +2998,7 @@ class FloorballSketch:
             self.balls,
             self.moves,
             self.label_intervals,
+            self.video_text_overlays,
             self.pause_intervals,
             self.voice_audio_var.get(),
             self.voice_intro_var.get(),
@@ -2764,6 +3026,7 @@ class FloorballSketch:
         self.balls.clear()
         self.moves = deepcopy(moves)
         self.label_intervals.clear()
+        self.video_text_overlays.clear()
         self.label_intro_duration_seconds = LABEL_INTRO_DURATION_SECONDS
         self.pause_intervals.clear()
         self.next_player = {
@@ -2813,6 +3076,7 @@ class FloorballSketch:
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
         self.selected_timeline_label_interval = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         self.current_stroke.clear()
         self._redraw_move = None
@@ -3016,6 +3280,9 @@ class FloorballSketch:
             "balls": deepcopy(self.balls),
             "moves": deepcopy(self.moves),
             "label_intervals": deepcopy(getattr(self, "label_intervals", [])),
+            "video_text_overlays": deepcopy(
+                getattr(self, "video_text_overlays", [])
+            ),
             "label_intro_duration_seconds": getattr(
                 self,
                 "label_intro_duration_seconds",
@@ -3078,6 +3345,7 @@ class FloorballSketch:
         self.balls.clear()
         self.moves.clear()
         self.label_intervals.clear()
+        self.video_text_overlays.clear()
         self.label_intro_duration_seconds = LABEL_INTRO_DURATION_SECONDS
         self.pause_intervals.clear()
         self.next_player = {"R": 1, "B": 1, "Y": 1}
@@ -3094,6 +3362,7 @@ class FloorballSketch:
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
         self.selected_timeline_label_interval = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         self.current_stroke.clear()
         self._redraw_move = None
@@ -3136,6 +3405,7 @@ class FloorballSketch:
         self.balls = state.get("balls", [])
         self.moves = state["moves"]
         self.label_intervals = state.get("label_intervals", [])
+        self.video_text_overlays = state.get("video_text_overlays", [])
         self.label_intro_duration_seconds = state.get(
             "label_intro_duration_seconds",
             LABEL_INTRO_DURATION_SECONDS,
@@ -3145,6 +3415,7 @@ class FloorballSketch:
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
         self.selected_timeline_label_interval = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         self.timeline_marquee = None
         self.next_player = state["next_player"]
@@ -3201,7 +3472,10 @@ class FloorballSketch:
                 self.status_var.set("Click and drag to place a coach and set the direction they face.")
             elif mode in ("add_QR", "add_QB"):
                 color = "red" if mode == "add_QR" else "blue"
-                self.status_var.set(f"Click and drag to place a {color} queue and set its direction.")
+                self.status_var.set(
+                    f"Click and drag to place a {color} queue of "
+                    f"{getattr(self, 'queue_player_count', 3)} players and set its direction."
+                )
             elif mode.startswith("add_equipment_"):
                 item_name = mode[len("add_equipment_"):].replace("_", " ")
                 self.status_var.set(f"Click the rink to place {item_name}.")
@@ -3236,6 +3510,20 @@ class FloorballSketch:
             button.winfo_rootx(),
             button.winfo_rooty() + button.winfo_height(),
         )
+
+    def _show_queue_size_menu(self, team):
+        self.queue_size_team = team
+        button = self.mode_buttons["add_Q" + team]
+        self.queue_size_menu.tk_popup(
+            button.winfo_rootx(),
+            button.winfo_rooty() + button.winfo_height(),
+        )
+
+    def _set_queue_size(self, player_count):
+        self.queue_player_count = player_count
+        team = self.queue_size_team
+        if team in ("R", "B"):
+            self._set_mode("add_Q" + team)
 
     def _place_standard_goalkeepers(self):
         existing = {
@@ -3694,11 +3982,12 @@ class FloorballSketch:
             facing = math.radians(queue.get("facing_degrees", 0.0))
             dx, dy = math.cos(facing), -math.sin(facing)
             radius = 14 * scale
-            for offset in (
-                -17 * QUEUE_ICON_SCALE * scale,
-                0,
-                17 * QUEUE_ICON_SCALE * scale,
-            ):
+            player_count = queue.get("player_count", 3)
+            offsets = (
+                (-17 * QUEUE_ICON_SCALE * scale, 0, 17 * QUEUE_ICON_SCALE * scale)
+                if player_count == 3 else (0,)
+            )
+            for offset in offsets:
                 cx, cy = x + offset * dx, y + offset * dy
                 self.canvas.create_oval(
                     cx - radius, cy - radius, cx + radius, cy + radius,
@@ -3752,6 +4041,81 @@ class FloorballSketch:
         self.status_var.set(
             f"Inserted a {duration:g}-second pause at frame {pause['frame']}."
         )
+
+    def _add_video_text(self):
+        if self.playing:
+            self.status_var.set("Stop playback before adding video text.")
+            return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Add video text")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+
+        body = ttk.Frame(dialog, padding=12)
+        body.pack(fill="both", expand=True)
+        ttk.Label(body, text="Text to show in the exercise video:").pack(anchor="w")
+        text_input = tk.Text(body, width=42, height=4, wrap="word")
+        text_input.pack(fill="x", pady=(4, 10))
+        ttk.Label(body, text="Video quadrant:").pack(anchor="w")
+        quadrant_var = tk.StringVar(value="Top left")
+        quadrant_combo = ttk.Combobox(
+            body,
+            textvariable=quadrant_var,
+            values=("Top left", "Top right", "Bottom left", "Bottom right"),
+            state="readonly",
+            width=18,
+        )
+        quadrant_combo.pack(anchor="w", pady=(4, 10))
+
+        buttons = ttk.Frame(body)
+        buttons.pack(fill="x")
+        ttk.Button(
+            buttons,
+            text="Cancel",
+            command=dialog.destroy,
+        ).pack(side="right")
+
+        def save_text():
+            text = text_input.get("1.0", "end-1c").strip()
+            if not text:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Enter the text to show in the video.",
+                    parent=dialog,
+                )
+                return
+            start_frame = self._current_frame()
+            overlay = {
+                "text": text,
+                "quadrant": quadrant_var.get().lower().replace(" ", "_"),
+                "start_frame": start_frame,
+                "end_frame": start_frame + 3 * FRAME_RATE,
+            }
+            self._record_undo()
+            self.video_text_overlays.append(overlay)
+            self.selected_timeline_text_overlay = overlay
+            self.selected_timeline_label_interval = None
+            self.selected_timeline_pause = None
+            self.selected_timeline_move = None
+            self.selected_timeline_moves = []
+            dialog.destroy()
+            self._draw_timeline()
+            self.status_var.set(
+                f"Added video text at frame {start_frame}; resize its timeline block to adjust duration."
+            )
+
+        ttk.Button(
+            buttons,
+            text="Add text",
+            style="Accent.TButton",
+            command=save_text,
+        ).pack(side="right", padx=(0, 6))
+        text_input.focus_set()
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+        dialog.bind("<Control-Return>", lambda _event: save_text())
+        self.root.wait_window(dialog)
 
     @staticmethod
     def _pause_duration_frames(pause):
@@ -3809,6 +4173,13 @@ class FloorballSketch:
             (interval["end_frame"] for interval in getattr(self, "label_intervals", [])),
             default=1,
         )
+        video_text_end = max(
+            (
+                overlay["end_frame"]
+                for overlay in getattr(self, "video_text_overlays", [])
+            ),
+            default=1,
+        )
         label_intro_end = max(
             1,
             round(
@@ -3829,6 +4200,7 @@ class FloorballSketch:
             movement_end,
             keyframe_end,
             label_end,
+            video_text_end,
             label_intro_end,
             pause_end,
         )
@@ -4185,6 +4557,22 @@ class FloorballSketch:
                 "events": label_events,
             })
 
+        if getattr(self, "video_text_overlays", []):
+            rows.append({
+                "label": "Video text",
+                "kind": "video_text",
+                "events": [
+                    {
+                        "move": overlay,
+                        "track": "video_text",
+                        "start": int(overlay["start_frame"]),
+                        "end": int(overlay["end_frame"]),
+                        "label": overlay["text"],
+                    }
+                    for overlay in self.video_text_overlays
+                ],
+            })
+
         if getattr(self, "pause_intervals", []):
             rows.append({
                 "label": "Pauses",
@@ -4279,6 +4667,7 @@ class FloorballSketch:
                 text=row["label"],
                 fill=(
                     "#e0b56d" if row["kind"] == "labels"
+                    else "#9bb8ee" if row["kind"] == "video_text"
                     else "#e7eaf0" if row["kind"] == "player"
                     else "#d8b287" if row["kind"] == "pauses"
                     else "#aab4c2"
@@ -4361,6 +4750,8 @@ class FloorballSketch:
                     tags = ("timeline_assignment", f"ball:{move['id']}")
                 elif event.get("pause"):
                     tags = ("timeline_pause",)
+                elif row["kind"] == "video_text":
+                    tags = ("timeline_video_text",)
                 else:
                     tags = ("timeline_move", f"move:{move['order']}")
                 if event.get("assignment"):
@@ -4369,6 +4760,8 @@ class FloorballSketch:
                     fill = "#7a6650"
                 elif row["kind"] == "labels":
                     fill = "#397d74"
+                elif row["kind"] == "video_text":
+                    fill = "#4969a5"
                 elif move.get("type") == "ROTATE":
                     fill = "#705aa8"
                 elif move.get("type") == "PASS":
@@ -4391,6 +4784,7 @@ class FloorballSketch:
                         and move is getattr(self, "selected_timeline_ball", None)
                         else "#fff15a"
                         if move is getattr(self, "selected_timeline_label_interval", None)
+                        or move is getattr(self, "selected_timeline_text_overlay", None)
                         else "#fff15a"
                         if any(move is selected for selected in self.selected_timeline_moves)
                         else "#f3d76b"
@@ -4406,6 +4800,7 @@ class FloorballSketch:
                             and move is getattr(self, "selected_timeline_ball", None)
                         )
                         or move is getattr(self, "selected_timeline_label_interval", None)
+                        or move is getattr(self, "selected_timeline_text_overlay", None)
                         or any(move is selected for selected in self.selected_timeline_moves)
                         else 2
                     ),
@@ -4416,6 +4811,10 @@ class FloorballSketch:
                     label = f"{move['id']} assigned"
                 elif row["kind"] == "labels":
                     label = event.get("label", "Player labels")
+                elif row["kind"] == "video_text":
+                    label = event.get("label", "Video text").replace("\n", " ")
+                    if len(label) > 28:
+                        label = label[:25] + "..."
                 elif move.get("type") == "ROTATE":
                     label = "Rotate"
                 elif row["kind"] == "player" and move.get("type") in ("PASS", "SHOT"):
@@ -4544,6 +4943,49 @@ class FloorballSketch:
             else "All players and arrows hidden."
         )
 
+    def _hide_arrows_up_to_playhead(self):
+        frame = self._current_frame()
+        player_orders, ball_orders = _movement_arrow_orders_completed_by_frame(
+            self.moves,
+            frame,
+        )
+        orders_to_hide = player_orders | ball_orders
+        moves_to_hide = [
+            move for move in self.moves
+            if int(move["order"]) in orders_to_hide
+            and move.get("show_path", True)
+        ]
+        if not moves_to_hide:
+            self.status_var.set(f"No movement arrows to hide through frame {frame}.")
+            return
+        self._record_undo()
+        for move in moves_to_hide:
+            move["show_path"] = False
+        self._draw()
+        self._draw_timeline()
+        self.status_var.set(
+            f"Hidden {len(moves_to_hide)} movement arrow(s) completed by frame {frame}."
+        )
+
+    def _unhide_all_arrows(self):
+        has_hidden_paths = any(
+            not move.get("show_path", True) for move in self.moves
+        ) or any(
+            not item.get("show_paths", True)
+            for item in (*self.players, *self.balls)
+        )
+        if not has_hidden_paths:
+            self.status_var.set("All movement arrows are already visible.")
+            return
+        self._record_undo()
+        for move in self.moves:
+            move["show_path"] = True
+        for item in (*self.players, *self.balls):
+            item["show_paths"] = True
+        self._draw()
+        self._draw_timeline()
+        self.status_var.set("All movement arrows shown.")
+
     def _update_visibility_toggle_button(self):
         button = getattr(self, "visibility_toggle_button", None)
         if button is None:
@@ -4638,7 +5080,7 @@ class FloorballSketch:
         if hovered is not None:
             on_right_edge = abs(x - hovered["right"]) <= 8
             on_left_edge = (
-                row["kind"] == "labels"
+                row["kind"] in ("labels", "video_text")
                 and abs(x - hovered["left"]) <= 8
             )
             if (
@@ -4690,6 +5132,7 @@ class FloorballSketch:
             self._seek_timeline_to_x(x, label_width)
             self.selected_timeline_pause = pause
             self.selected_timeline_label_interval = None
+            self.selected_timeline_text_overlay = None
             self.selected_timeline_move = None
             self.selected_timeline_moves = []
             self.selected_timeline_ball = None
@@ -4705,9 +5148,10 @@ class FloorballSketch:
                 "undo_state": self._capture_undo_state(),
             }
             return
-        if row is not None and row.get("kind") == "labels":
+        if row is not None and row.get("kind") in ("labels", "video_text"):
             if frame is None:
                 return
+            is_video_text = row["kind"] == "video_text"
             if event_layout is None and any(
                 event.get("fixed_intro")
                 and event["left"] <= x <= event["right"]
@@ -4716,6 +5160,8 @@ class FloorballSketch:
             ):
                 return
             if event_layout is None:
+                if is_video_text:
+                    return
                 if x < label_width:
                     return
                 self.label_intervals = getattr(self, "label_intervals", [])
@@ -4732,6 +5178,7 @@ class FloorballSketch:
                 }
                 self.label_intervals.append(interval)
                 self.selected_timeline_label_interval = interval
+                self.selected_timeline_text_overlay = None
                 self.selected_timeline_pause = None
                 self.selected_timeline_move = None
                 self.selected_timeline_moves = []
@@ -4755,7 +5202,12 @@ class FloorballSketch:
 
             interval = event_layout["move"]
             self._seek_timeline_to_x(x, label_width)
-            self.selected_timeline_label_interval = interval
+            self.selected_timeline_label_interval = (
+                None if is_video_text else interval
+            )
+            self.selected_timeline_text_overlay = (
+                interval if is_video_text else None
+            )
             self.selected_timeline_pause = None
             self.selected_timeline_move = None
             self.selected_timeline_moves = []
@@ -4773,7 +5225,7 @@ class FloorballSketch:
                 mode = "move"
             self.timeline_drag = {
                 "move": interval,
-                "kind": "labels",
+                "kind": row["kind"],
                 "moves": [(interval, int(interval["start_frame"]), int(interval["end_frame"]))],
                 "mode": mode,
                 "x": x,
@@ -4787,6 +5239,7 @@ class FloorballSketch:
             return
         if event_layout is None:
             self.selected_timeline_pause = None
+            self.selected_timeline_text_overlay = None
             if y >= header_height and frame is not None:
                 self._seek_timeline_to_x(x, label_width)
                 self.timeline_drag = None
@@ -4805,6 +5258,7 @@ class FloorballSketch:
             if frame is not None:
                 self._seek_timeline_to_x(x, label_width)
             self.selected_timeline_label_interval = None
+            self.selected_timeline_text_overlay = None
             self.selected_timeline_pause = None
             self.selected_timeline_ball = event_layout["move"]
             self.selected_timeline_move = None
@@ -4815,6 +5269,7 @@ class FloorballSketch:
             return
         move = event_layout["move"]
         self.selected_timeline_label_interval = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         if row["kind"] == "player" and x < event_layout["left"]:
             self._record_undo()
@@ -4949,7 +5404,7 @@ class FloorballSketch:
             )
             self._draw_timeline()
             return
-        elif drag.get("kind") == "labels" and drag["mode"] == "resize":
+        elif drag.get("kind") in ("labels", "video_text") and drag["mode"] == "resize":
             target_frame = self._display_frame_to_timeline_frame(
                 self._frame_to_display_frame(drag["end"]) + delta
             )
@@ -4959,7 +5414,7 @@ class FloorballSketch:
             )
             self._draw_timeline()
             return
-        elif drag.get("kind") == "labels":
+        elif drag.get("kind") in ("labels", "video_text"):
             interval = drag["move"]
             target_frame = self._display_frame_to_timeline_frame(
                 self._frame_to_display_frame(drag["start"]) + delta
@@ -5053,23 +5508,35 @@ class FloorballSketch:
             state = self.timeline_drag["undo_state"]
             self.timeline_drag = None
             current_label_intervals = getattr(self, "label_intervals", [])
+            current_video_text = getattr(self, "video_text_overlays", [])
             current_pause_intervals = getattr(self, "pause_intervals", [])
             if (
                 state["moves"] != self.moves
                 or state.get("label_intervals", []) != current_label_intervals
+                or state.get("video_text_overlays", []) != current_video_text
                 or state.get("pause_intervals", []) != current_pause_intervals
             ):
                 self._record_undo(state)
-                self.status_var.set(
-                    "Pause duration updated in the timeline."
-                    if state.get("pause_intervals", []) != current_pause_intervals
+                if (
+                    state.get("pause_intervals", []) != current_pause_intervals
                     and state["moves"] == self.moves
                     and state.get("label_intervals", []) == current_label_intervals
-                    else "Player-label visibility updated in the timeline."
-                    if state.get("label_intervals", []) != current_label_intervals
+                    and state.get("video_text_overlays", []) == current_video_text
+                ):
+                    status = "Pause duration updated in the timeline."
+                elif (
+                    state.get("label_intervals", []) != current_label_intervals
                     and state["moves"] == self.moves
-                    else "Timeline updated; movement timing will be used in preview and Blender."
-                )
+                ):
+                    status = "Player-label visibility updated in the timeline."
+                elif (
+                    state.get("video_text_overlays", []) != current_video_text
+                    and state["moves"] == self.moves
+                ):
+                    status = "Video text timing updated in the timeline."
+                else:
+                    status = "Timeline updated; movement timing will be used in preview and Blender."
+                self.status_var.set(status)
 
     def _timeline_mousewheel(self, event, x11_direction=None):
         if x11_direction is not None:
@@ -5162,6 +5629,12 @@ class FloorballSketch:
             interval["end_frame"] = max(
                 interval["start_frame"] + 1,
                 scale_frame(interval["end_frame"]),
+            )
+        for overlay in getattr(self, "video_text_overlays", []):
+            overlay["start_frame"] = scale_frame(overlay["start_frame"])
+            overlay["end_frame"] = max(
+                overlay["start_frame"] + 1,
+                scale_frame(overlay["end_frame"]),
             )
         for pause in getattr(self, "pause_intervals", []):
             pause["frame"] = scale_frame(pause["frame"])
@@ -6831,6 +7304,7 @@ class FloorballSketch:
                     "id": marker_id,
                     "team": team,
                     "number": number,
+                    "player_count": getattr(self, "queue_player_count", 3),
                     "x": nx,
                     "y": ny,
                     "facing_degrees": 0.0,
@@ -7367,6 +7841,24 @@ class FloorballSketch:
         )
 
     def _delete_selected_moves(self):
+        selected_text = getattr(self, "selected_timeline_text_overlay", None)
+        if selected_text is not None:
+            if not any(
+                overlay is selected_text
+                for overlay in self.video_text_overlays
+            ):
+                self.selected_timeline_text_overlay = None
+                self.status_var.set("Select video text in the timeline to delete.")
+                return
+            self._record_undo()
+            self.video_text_overlays = [
+                overlay for overlay in self.video_text_overlays
+                if overlay is not selected_text
+            ]
+            self.selected_timeline_text_overlay = None
+            self._draw_timeline()
+            self.status_var.set("Removed video text.")
+            return
         selected_label = getattr(self, "selected_timeline_label_interval", None)
         if selected_label is not None:
             if not any(
@@ -7439,6 +7931,7 @@ class FloorballSketch:
             self.selected_timeline_move is not None
             or self.selected_timeline_moves
             or getattr(self, "selected_timeline_label_interval", None) is not None
+            or getattr(self, "selected_timeline_text_overlay", None) is not None
             or getattr(self, "selected_timeline_pause", None) is not None
         ):
             self._delete_selected_moves()
@@ -7604,6 +8097,7 @@ class FloorballSketch:
             "balls": self.balls,
             "movements": movements,
             "label_intervals": getattr(self, "label_intervals", []),
+            "video_text_overlays": getattr(self, "video_text_overlays", []),
             "label_intro_duration_seconds": getattr(
                 self,
                 "label_intro_duration_seconds",
@@ -7689,6 +8183,26 @@ class FloorballSketch:
                 for interval in label_intervals
             ):
                 raise ValueError("The exercise contains invalid player-label timing.")
+            video_text_overlays = exercise.get("video_text_overlays", [])
+            if not isinstance(video_text_overlays, list) or any(
+                not isinstance(overlay, dict)
+                or not isinstance(overlay.get("text"), str)
+                or not overlay["text"].strip()
+                or overlay.get("quadrant") not in (
+                    "top_left",
+                    "top_right",
+                    "bottom_left",
+                    "bottom_right",
+                )
+                or isinstance(overlay.get("start_frame"), bool)
+                or not isinstance(overlay.get("start_frame"), int)
+                or overlay["start_frame"] < 1
+                or isinstance(overlay.get("end_frame"), bool)
+                or not isinstance(overlay.get("end_frame"), int)
+                or overlay["end_frame"] <= overlay["start_frame"]
+                for overlay in video_text_overlays
+            ):
+                raise ValueError("The exercise contains invalid video text.")
             label_intro_duration = exercise.get(
                 "label_intro_duration_seconds",
                 LABEL_INTRO_DURATION_SECONDS,
@@ -7756,7 +8270,19 @@ class FloorballSketch:
                 raise ValueError("The exercise contains an invalid movement-number setting.")
             if any(not isinstance(player, dict) or "id" not in player for player in players):
                 raise ValueError("The exercise contains an invalid player.")
-            if any(not isinstance(queue, dict) or "id" not in queue for queue in queues):
+            if any(
+                not isinstance(queue, dict)
+                or "id" not in queue
+                or (
+                    "player_count" in queue
+                    and (
+                        isinstance(queue["player_count"], bool)
+                        or not isinstance(queue["player_count"], int)
+                        or queue["player_count"] not in (1, 3)
+                    )
+                )
+                for queue in queues
+            ):
                 raise ValueError("The exercise contains an invalid queue.")
             if any(
                 not isinstance(item, dict)
@@ -7794,6 +8320,7 @@ class FloorballSketch:
                     "movements": moves,
                     "balls": balls,
                     "label_intervals": label_intervals,
+                    "video_text_overlays": video_text_overlays,
                     "pause_intervals": pause_intervals,
                 }, delay_frames)
                 exercise["label_intro_delay_applied"] = True
@@ -7808,6 +8335,7 @@ class FloorballSketch:
         self.balls = balls
         self.moves = moves
         self.label_intervals = label_intervals
+        self.video_text_overlays = video_text_overlays
         self.label_intro_duration_seconds = label_intro_duration
         self.label_intro_delay_applied = True
         self.pause_intervals = pause_intervals
@@ -7922,6 +8450,7 @@ class FloorballSketch:
         self.selected_timeline_move = None
         self.selected_timeline_moves = []
         self.selected_queue = None
+        self.selected_timeline_text_overlay = None
         self.selected_timeline_pause = None
         self._refresh_players()
         self._frame_changed()
@@ -8157,14 +8686,19 @@ class FloorballSketch:
                     else f"{view_name}.png"
                 )
                 for image_index in range(1, image_count + 1)
-                for view_name in ("top_view", "action_view")
+                for view_name in ("overview", "perspective")
             )
             self.status_var.set(
                 f"Generating {image_count} image set(s) in {render_directory}"
             )
             threading.Thread(
                 target=self._finish_generated_images,
-                args=(process, output_paths, working_blend_path),
+                args=(
+                    process,
+                    output_paths,
+                    working_blend_path,
+                    image_movement_selection,
+                ),
                 daemon=True,
             ).start()
         elif render_mode in ("top", "perspective"):
@@ -8181,7 +8715,13 @@ class FloorballSketch:
                 f"Opened a working copy in Blender: {working_blend_path}"
             )
 
-    def _finish_generated_images(self, process, output_paths, working_blend_path):
+    def _finish_generated_images(
+        self,
+        process,
+        output_paths,
+        working_blend_path,
+        image_movement_selection=None,
+    ):
         try:
             try:
                 return_code = process.wait()
@@ -8195,11 +8735,23 @@ class FloorballSketch:
                     "Blender did not create the expected images: "
                     + ", ".join(str(path) for path in missing)
                 )
-        except (OSError, RuntimeError) as error:
+            for output_index, output_path in enumerate(output_paths):
+                if image_movement_selection:
+                    selection_index = output_index // 2
+                    if (
+                        output_index % 2 == 0
+                        and selection_index < len(image_movement_selection)
+                        and image_movement_selection[selection_index] is not None
+                    ):
+                        _crop_generated_image(
+                            output_path,
+                            image_movement_selection[selection_index],
+                        )
+        except (OSError, RuntimeError, ValueError) as error:
             self.root.after(
                 0,
                 self._view_render_failed,
-                "top and ActionCamera images",
+                "overview and perspective images",
                 str(error),
             )
             return

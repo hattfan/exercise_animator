@@ -148,6 +148,52 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         self.assertEqual((pass_event["start"], pass_event["end"]), (42, 85))
 
+    def test_video_text_uses_its_own_resizable_timeline_row(self):
+        overlay = {
+            "text": "Watch the pass",
+            "quadrant": "top_left",
+            "start_frame": 25,
+            "end_frame": 73,
+        }
+        self.sketch.video_text_overlays = [overlay]
+
+        row = next(
+            row for row in self.sketch._timeline_rows(self.sketch.moves)
+            if row["kind"] == "video_text"
+        )
+
+        self.assertEqual(row["label"], "Video text")
+        self.assertEqual(len(row["events"]), 1)
+        self.assertIs(row["events"][0]["move"], overlay)
+        self.assertEqual(
+            (row["events"][0]["start"], row["events"][0]["end"]),
+            (25, 73),
+        )
+
+    def test_video_text_timeline_resize_changes_its_duration(self):
+        overlay = {
+            "text": "Watch the pass",
+            "quadrant": "top_left",
+            "start_frame": 25,
+            "end_frame": 73,
+        }
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch._draw_timeline = Mock()
+        self.sketch.timeline_drag = {
+            "kind": "video_text",
+            "mode": "resize",
+            "move": overlay,
+            "x": 0,
+            "start": 25,
+            "end": 73,
+        }
+
+        self.sketch._timeline_mouse_drag(SimpleNamespace(x=8))
+
+        self.assertEqual(overlay["start_frame"], 25)
+        self.assertEqual(overlay["end_frame"], 75)
+        self.sketch._draw_timeline.assert_called_once_with()
+
     def test_preview_facing_follows_the_active_run_path(self):
         self.sketch.players[0]["facing_degrees"] = 25.0
         self.sketch.moves = [

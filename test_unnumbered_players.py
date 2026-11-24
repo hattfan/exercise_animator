@@ -27,6 +27,8 @@ class UnnumberedPlayerTests(unittest.TestCase):
         sketch.next_unnumbered = {"R": 1, "B": 1, "Y": 1}
         sketch.next_goalkeeper = {"R": 1, "B": 1}
         sketch.next_coach = 1
+        sketch.next_queue = {"R": 1, "B": 1}
+        sketch.queue_player_count = 3
         sketch.player_number_var = FakeVariable("")
         sketch.selected_player = None
         sketch.selected_queue = None
@@ -70,6 +72,18 @@ class UnnumberedPlayerTests(unittest.TestCase):
         sketch._mouse_down(SimpleNamespace(x=50, y=50))
 
         self.assertEqual(sketch.players[-1]["id"], "YU2")
+
+    def test_queue_records_one_or_three_idle_players_without_adding_pass_targets(self):
+        for player_count in (1, 3):
+            with self.subTest(player_count=player_count):
+                sketch = self.make_sketch("R")
+                sketch.mode = "add_QR"
+                sketch.queue_player_count = player_count
+
+                sketch._mouse_down(SimpleNamespace(x=50, y=50))
+
+                self.assertEqual(sketch.queues[0]["player_count"], player_count)
+                self.assertEqual(sketch.players, [])
 
     def test_numbered_player_uses_the_first_available_number(self):
         sketch = self.make_sketch("R")
