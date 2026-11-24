@@ -37,7 +37,7 @@ assignments infer them from their dribble, pass, and shot movements when loaded.
 
 ## Reusable test exercise
 
-`test_sequence.json` stores the R1/coach/goalkeeper test setup and its six
+`tests/fixtures/test_sequence.json` stores the R1/coach/goalkeeper test setup and its six
 manually timed movements. In the sketch app, choose **Load JSON** in the
 Render / export panel and open this file to restore the setup without redrawing.
 Choose **Save exercise** from the File menu to save the current sketch in

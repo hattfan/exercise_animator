@@ -153,7 +153,7 @@ class ExerciseVideoTests(unittest.TestCase):
             blend_path = Path(temporary_directory) / "template.blend"
             blend_path.write_bytes(b"untouched template")
             render_root = Path(temporary_directory) / "renders"
-            music_path = Path(__file__).with_name("requirements.txt")
+            music_path = Path(__file__).parent.parent / "requirements.txt"
             sketch = FloorballSketch.__new__(FloorballSketch)
             sketch.players = [{}]
             sketch.queues = []
