@@ -313,7 +313,15 @@ class ExerciseSaveTests(unittest.TestCase):
             with patch("floorball_sketch.threading.Thread", return_value=worker) as thread:
                 with patch(
                     "firestore_exercise_store.save_exercise",
-                    return_value="practice-id",
+                    return_value=(
+                        "practice-id",
+                        {
+                            **exercise,
+                            "firestore_exercise_id": "practice-id",
+                            "voice_storage_urls": {},
+                            "voice_storage_content_types": {},
+                        },
+                    ),
                 ) as save_exercise:
                     sketch._save_exercise()
                     thread.call_args.kwargs["target"]()
@@ -332,6 +340,9 @@ class ExerciseSaveTests(unittest.TestCase):
             save_exercise.call_args.args[0],
             exercise,
         )
+        self.assertTrue(
+            save_exercise.call_args.kwargs["return_saved_exercise"]
+        )
         self.assertEqual(sketch.firestore_exercise_id_var.set.call_args.args[0], "practice-id")
         self.assertEqual(
             sketch._firestore_exercises_cache,
@@ -341,6 +352,8 @@ class ExerciseSaveTests(unittest.TestCase):
                     {
                         **exercise,
                         "firestore_exercise_id": "practice-id",
+                        "voice_storage_urls": {},
+                        "voice_storage_content_types": {},
                     },
                 )
             ],

@@ -46,6 +46,8 @@ class FirestoreExerciseStoreTests(unittest.TestCase):
             {
                 **exercise,
                 "firestore_exercise_id": "generated-id",
+                "voice_storage_urls": {},
+                "voice_storage_content_types": {},
             },
             merge=True,
         )
@@ -93,6 +95,8 @@ class FirestoreExerciseStoreTests(unittest.TestCase):
             {
                 **exercise,
                 "firestore_exercise_id": "practice-id",
+                "voice_storage_urls": {},
+                "voice_storage_content_types": {},
             },
             merge=True,
         )
@@ -123,10 +127,132 @@ class FirestoreExerciseStoreTests(unittest.TestCase):
             {
                 **exercise,
                 "firestore_exercise_id": "generated-id",
+                "voice_storage_urls": {},
+                "voice_storage_content_types": {},
             },
             merge=True,
         )
         self.assertEqual(result, "generated-id")
+
+    def test_save_persists_uploaded_voice_storage_references(self):
+        document = types.SimpleNamespace(id="generated-id", set=Mock())
+        collection = Mock()
+        collection.document.return_value = document
+        app, client = mock_firestore(collection)
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+            "voice_audio_swedish": "./voices/practice.mp3",
+        }
+        voice_urls = {
+            "voice_audio_swedish": "https://storage.invalid/voice",
+        }
+        content_types = {"voice_audio_swedish": "audio/mpeg"}
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ), patch(
+            "firestore_exercise_store.upload_voice_files",
+            return_value=(voice_urls, content_types),
+        ) as upload_voice:
+            result = save_exercise(
+                exercise,
+                "service-account.json",
+                "bucket",
+                return_saved_exercise=True,
+            )
+
+        upload_voice.assert_called_once()
+        upload_arguments = upload_voice.call_args
+        self.assertEqual(upload_arguments.args[0], "generated-id")
+        self.assertEqual(
+            upload_arguments.args[1]["firestore_exercise_id"],
+            "generated-id",
+        )
+        self.assertIs(upload_arguments.args[2], app)
+        self.assertEqual(upload_arguments.args[3], "bucket")
+        self.assertIsNone(upload_arguments.kwargs["previous_urls"])
+        self.assertIsNone(upload_arguments.kwargs["previous_content_types"])
+        document.set.assert_called_once_with(
+            {
+                **exercise,
+                "firestore_exercise_id": "generated-id",
+                "voice_storage_urls": voice_urls,
+                "voice_storage_content_types": content_types,
+            },
+            merge=True,
+        )
+        self.assertEqual(
+            result,
+            (
+                "generated-id",
+                {
+                    **exercise,
+                    "firestore_exercise_id": "generated-id",
+                    "voice_storage_urls": voice_urls,
+                    "voice_storage_content_types": content_types,
+                },
+            ),
+        )
+
+    def test_save_removes_unreferenced_voice_after_saving_document(self):
+        events = []
+        document = types.SimpleNamespace(
+            id="practice-id",
+            set=Mock(side_effect=lambda *_args, **_kwargs: events.append("set")),
+        )
+        snapshot = types.SimpleNamespace(
+            id="practice-id",
+            reference=document,
+            to_dict=lambda: {
+                "voice_storage_urls": {
+                    "voice_audio_swedish": "old-url",
+                },
+                "voice_storage_content_types": {
+                    "voice_audio_swedish": "audio/mpeg",
+                },
+            },
+        )
+        collection = Mock()
+        app, client = mock_firestore(collection)
+        collection.where.return_value.limit.return_value.stream.return_value = [
+            snapshot
+        ]
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+        }
+
+        def cleanup(*_args, **_kwargs):
+            events.append("cleanup")
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ), patch(
+            "firestore_exercise_store.upload_voice_files",
+            return_value=({}, {}),
+        ), patch(
+            "firestore_exercise_store.delete_unreferenced_voice_files",
+            side_effect=cleanup,
+        ) as delete_unreferenced:
+            save_exercise(exercise, "service-account.json", "bucket")
+
+        self.assertEqual(events, ["set", "cleanup"])
+        delete_unreferenced.assert_called_once_with(
+            "practice-id",
+            {"voice_audio_swedish": "old-url"},
+            {},
+            app,
+            "bucket",
+        )
 
     def test_save_can_target_a_different_collection(self):
         document = types.SimpleNamespace(id="web-id", set=Mock())

@@ -6,6 +6,10 @@ from firebase_client import (
     EXERCISE_COLLECTION_NAME,
     get_firebase_app,
 )
+from firebase_voice_storage import (
+    delete_unreferenced_voice_files,
+    upload_voice_files,
+)
 
 
 COLLECTION_NAME = EXERCISE_COLLECTION_NAME
@@ -34,12 +38,14 @@ def save_exercise(
     service_account_path,
     storage_bucket,
     collection_name=COLLECTION_NAME,
+    return_saved_exercise=False,
 ):
     if not isinstance(exercise, dict) or exercise.get("format") != "floorball-exercise":
         raise ValueError("A valid floorball exercise is required.")
 
     data = deepcopy(exercise)
-    collection = _collection(service_account_path, storage_bucket, collection_name)
+    _firebase_admin, app = get_firebase_app(service_account_path, storage_bucket)
+    collection = firestore.client(app=app).collection(collection_name)
     exercise_name = data.get("exercise_name")
     matching_documents = []
     if isinstance(exercise_name, str) and exercise_name.strip():
@@ -63,7 +69,36 @@ def save_exercise(
         else collection.document()
     )
     data["firestore_exercise_id"] = document_reference.id
+    previous_data = (
+        matching_documents[0].to_dict()
+        if matching_documents
+        and callable(getattr(matching_documents[0], "to_dict", None))
+        else None
+    )
+    if not isinstance(previous_data, dict):
+        previous_data = {}
+    voice_urls, voice_content_types = upload_voice_files(
+        document_reference.id,
+        data,
+        app,
+        storage_bucket,
+        previous_urls=previous_data.get("voice_storage_urls"),
+        previous_content_types=previous_data.get(
+            "voice_storage_content_types"
+        ),
+    )
+    data["voice_storage_urls"] = voice_urls
+    data["voice_storage_content_types"] = voice_content_types
     document_reference.set(data, merge=True)
+    delete_unreferenced_voice_files(
+        document_reference.id,
+        previous_data.get("voice_storage_urls", {}),
+        voice_urls,
+        app,
+        storage_bucket,
+    )
+    if return_saved_exercise:
+        return document_reference.id, deepcopy(data)
     return document_reference.id
 
 

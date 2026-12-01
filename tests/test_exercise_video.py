@@ -10,6 +10,7 @@ from PIL import Image
 
 from floorball_sketch import (
     FloorballSketch,
+    _migrate_legacy_exercise_json,
     _create_overview_gif,
     _compose_exercise_video,
     _create_video_intro,
@@ -402,6 +403,173 @@ class ExerciseVideoTests(unittest.TestCase):
             status = sketch._saved_video_voice_status(exercise_path)
 
         self.assertEqual(status, {"swedish": True, "english": False})
+
+    def test_video_queue_merges_firestore_voice_urls_into_local_copy(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            exercise_directory = Path(temporary_directory)
+            exercise_path = exercise_directory / "Practice.json"
+            exercise_path.write_text(
+                json.dumps(
+                    {
+                        "format": "floorball-exercise",
+                        "exercise_name": "Practice",
+                        "firestore_exercise_id": "practice-id",
+                        "voice_storage_urls": {},
+                        "voice_storage_content_types": {},
+                    }
+                ),
+                encoding="utf-8",
+            )
+            latest_url = (
+                "https://firebasestorage.googleapis.com/v0/b/"
+                "coacharn-5d339.firebasestorage.app/o/"
+                "exercises%2Fpractice-id%2Fvoices%2Fvoice_audio_swedish"
+                "?alt=media&token=latest"
+            )
+            sketch = FloorballSketch.__new__(FloorballSketch)
+            sketch._firestore_exercises_cache = [
+                (
+                    "practice-id",
+                    {
+                        "format": "floorball-exercise",
+                        "exercise_name": "Practice",
+                        "voice_storage_urls": {
+                            "voice_audio_swedish": latest_url,
+                        },
+                        "voice_storage_content_types": {
+                            "voice_audio_swedish": "audio/mpeg",
+                        },
+                    },
+                )
+            ]
+
+            with patch("floorball_sketch.EXERCISE_JSON_DIR", exercise_directory):
+                paths, names = sketch._saved_video_queue_exercises()
+
+            saved_exercise = json.loads(exercise_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(paths, [exercise_path])
+        self.assertEqual(names, ["Practice"])
+        self.assertEqual(
+            saved_exercise["voice_storage_urls"]["voice_audio_swedish"],
+            latest_url,
+        )
+        self.assertEqual(
+            saved_exercise["voice_storage_content_types"]["voice_audio_swedish"],
+            "audio/mpeg",
+        )
+
+    def test_video_queue_prefers_latest_firestore_voice_over_local_copy(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            exercise_directory = root / "exercise_json"
+            exercise_directory.mkdir()
+            voices_directory = root / "voices"
+            voices_directory.mkdir()
+            swedish_voice = voices_directory / "old-swedish.mp3"
+            english_voice = voices_directory / "old-english.mp3"
+            music_path = root / "music.mp3"
+            for path in (swedish_voice, english_voice, music_path):
+                path.touch()
+            exercise_path = exercise_directory / "Practice.json"
+            voice_urls = {
+                field: (
+                    "https://firebasestorage.googleapis.com/v0/b/"
+                    "coacharn-5d339.firebasestorage.app/o/"
+                    f"exercises%2Fpractice-id%2Fvoices%2F{field}"
+                    "?alt=media&token=latest"
+                )
+                for field in ("voice_audio_swedish", "voice_audio_english")
+            }
+            exercise_path.write_text(
+                json.dumps(
+                    {
+                        "format": "floorball-exercise",
+                        "exercise_name": "Practice",
+                        "firestore_exercise_id": "practice-id",
+                        "players": [{}],
+                        "queues": [],
+                        "movements": [],
+                        "voice_audio_swedish": str(swedish_voice),
+                        "voice_audio_english": str(english_voice),
+                        "voice_storage_urls": voice_urls,
+                        "voice_storage_content_types": {
+                            field: "audio/mpeg" for field in voice_urls
+                        },
+                        "music_audio": str(music_path),
+                        "video_playback_speed": 1.0,
+                    }
+                ),
+                encoding="utf-8",
+            )
+            sketch = FloorballSketch.__new__(FloorballSketch)
+            sketch.voice_intro_var = types.SimpleNamespace(get=lambda: "")
+            sketch.voice_audio_swedish_var = types.SimpleNamespace(get=lambda: "")
+            sketch.voice_audio_english_var = types.SimpleNamespace(get=lambda: "")
+            sketch.music_audio_var = types.SimpleNamespace(get=lambda: "")
+
+            with patch("floorball_sketch.EXERCISE_JSON_DIR", exercise_directory):
+                queue_item = sketch._prepare_video_queue_item(exercise_path)
+
+        self.assertEqual(queue_item["voice_audio_swedish"], "")
+        self.assertEqual(queue_item["voice_audio_english"], "")
+        self.assertEqual(queue_item["voice_download_fields"], {
+            "voice_audio_swedish": "voice_audio_swedish",
+            "voice_audio_english": "voice_audio_english",
+        })
+        self.assertEqual(queue_item["music_audio"], str(music_path))
+
+    def test_legacy_exercise_json_is_migrated_without_overwriting_user_files(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            root = Path(temporary_directory)
+            resources = root / "resources"
+            application = root / "application"
+            user_exercises = root / "user-data" / "exercise_json"
+            for directory in (
+                resources / "exercise_json",
+                application / "exercise_json",
+                user_exercises,
+            ):
+                directory.mkdir(parents=True)
+            (resources / "exercise_json" / "old-resource.json").write_text(
+                "resource",
+                encoding="utf-8",
+            )
+            (application / "exercise_json" / "old-app.json").write_text(
+                "app",
+                encoding="utf-8",
+            )
+            existing_path = user_exercises / "existing.json"
+            existing_path.write_text("newer user copy", encoding="utf-8")
+            (application / "exercise_json" / "existing.json").write_text(
+                "old installed copy",
+                encoding="utf-8",
+            )
+
+            with patch("floorball_sketch.IS_FROZEN", True), patch(
+                "floorball_sketch.RESOURCE_DIRECTORY",
+                resources,
+            ), patch(
+                "floorball_sketch.APPLICATION_DIRECTORY",
+                application,
+            ), patch(
+                "floorball_sketch.EXERCISE_JSON_DIR",
+                user_exercises,
+            ):
+                migrated_count = _migrate_legacy_exercise_json()
+
+            migrated_resource = user_exercises / "old-resource.json"
+            migrated_app = user_exercises / "old-app.json"
+            self.assertEqual(migrated_count, 2)
+            self.assertEqual(
+                migrated_resource.read_text(encoding="utf-8"),
+                "resource",
+            )
+            self.assertEqual(migrated_app.read_text(encoding="utf-8"), "app")
+            self.assertEqual(
+                existing_path.read_text(encoding="utf-8"),
+                "newer user copy",
+            )
 
     def test_saved_exercise_completion_status_is_persisted(self):
         with tempfile.TemporaryDirectory() as temporary_directory:

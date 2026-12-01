@@ -26,6 +26,10 @@ from app_updater import (
     record_update_check,
     update_check_is_due,
 )
+from firebase_voice_storage import (
+    download_voice_files,
+    is_valid_voice_download_url,
+)
 from local_ai import (
     DEFAULT_OLLAMA_MODEL,
     build_movement_plan,
@@ -89,6 +93,37 @@ COACHEN_LOGO = RESOURCE_DIRECTORY / "Coachen_logo_green_white.png"
 DEFAULT_MUSIC = RESOURCE_DIRECTORY / "music.mp3"
 INTRO_DURATION_SECONDS = 3.0
 OUTRO_DURATION_SECONDS = 5.0
+
+
+def _migrate_legacy_exercise_json():
+    if not IS_FROZEN:
+        return 0
+
+    legacy_directories = {
+        (RESOURCE_DIRECTORY / "exercise_json").resolve(),
+        (APPLICATION_DIRECTORY / "exercise_json").resolve(),
+    }
+    legacy_files = [
+        path
+        for directory in legacy_directories
+        if directory != EXERCISE_JSON_DIR.resolve() and directory.is_dir()
+        for path in directory.glob("*.json")
+        if path.is_file()
+    ]
+    if not legacy_files:
+        return 0
+
+    EXERCISE_JSON_DIR.mkdir(parents=True, exist_ok=True)
+    migrated_count = 0
+    for source_path in legacy_files:
+        destination_path = EXERCISE_JSON_DIR / source_path.name
+        if destination_path.exists():
+            continue
+        shutil.copy2(source_path, destination_path)
+        migrated_count += 1
+    return migrated_count
+
+
 GOAL_PLACEMENT_LABELS = {
     "None": "none",
     "2 goals (standard)": "both",
@@ -880,7 +915,7 @@ def infer_ball_assignments(moves):
 class FloorballSketch:
     def __init__(self, root):
         self.root = root
-        self.root.title(APP_TITLE)
+        self.root.title(f"{APP_TITLE} - v{APP_VERSION}")
         self.root.geometry("1120x760")
         self.players = []
         self.queues = []
@@ -989,6 +1024,7 @@ class FloorballSketch:
         self._video_render_queue = []
         self._video_render_queue_index = 0
         self._video_queue_blender = None
+        self._video_queue_open_pending = False
         self._render_log_lines = []
         self._render_log_path = None
         self._render_log_offset = 0
@@ -1000,9 +1036,33 @@ class FloorballSketch:
         self._update_check_in_progress = False
         self._update_download_in_progress = False
         self._update_check_cache_path = USER_DATA_DIRECTORY / "update_check.txt"
+        self._update_progress_window = None
+        self._update_progress_bar = None
+        self._update_progress_label = None
+        self._update_progress_log = None
+        self._legacy_exercise_migration_error = None
+        try:
+            self._legacy_exercise_migration_count = _migrate_legacy_exercise_json()
+        except OSError as error:
+            self._legacy_exercise_migration_error = str(error)
 
         self._apply_dark_theme()
         self._build_ui()
+        if self._legacy_exercise_migration_error:
+            migration_error = self._legacy_exercise_migration_error
+            self.root.after_idle(
+                lambda: messagebox.showwarning(
+                    APP_TITLE,
+                    "Could not import saved exercises from the previous "
+                    f"installation:\n{migration_error}",
+                    parent=self.root,
+                )
+            )
+        elif self._legacy_exercise_migration_count:
+            self.status_var.set(
+                f"Restored {self._legacy_exercise_migration_count} saved "
+                "exercise(s) from the previous installation."
+            )
         self._update_firebase_upload_menu_state()
         self._shortcut_toast_generation = 0
         self.shortcut_toast_label = tk.Label(
@@ -1136,6 +1196,7 @@ class FloorballSketch:
             return
         self._update_download_in_progress = True
         self.status_var.set(f"Downloading update {release.version}...")
+        self._open_update_progress_window(release)
         last_reported_percent = [-1]
 
         def report_progress(downloaded, total):
@@ -1149,6 +1210,8 @@ class FloorballSketch:
                 self._show_update_download_progress,
                 release.version,
                 percent,
+                downloaded,
+                total,
             )
 
         def worker():
@@ -1170,19 +1233,126 @@ class FloorballSketch:
 
         threading.Thread(target=worker, daemon=True).start()
 
-    def _show_update_download_progress(self, version, percent):
+    def _open_update_progress_window(self, release):
+        window = tk.Toplevel(self.root)
+        window.title("Updating Exercise Animator")
+        window.transient(self.root)
+        window.geometry("500x310")
+        window.minsize(420, 260)
+        self._update_progress_window = window
+
+        content = ttk.Frame(window, padding=12)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text=f"Current version: {APP_VERSION}    New version: {release.version}",
+        ).pack(anchor="w", pady=(0, 10))
+
+        self._update_progress_label = tk.StringVar(value="Starting download...")
+        ttk.Label(
+            content,
+            textvariable=self._update_progress_label,
+        ).pack(anchor="w", pady=(0, 6))
+        self._update_progress_bar = ttk.Progressbar(
+            content,
+            mode="determinate",
+            maximum=100,
+            value=0,
+        )
+        self._update_progress_bar.pack(fill="x", pady=(0, 10))
+
+        log_frame = ttk.Frame(content)
+        log_frame.pack(fill="both", expand=True)
+        self._update_progress_log = tk.Text(
+            log_frame,
+            height=8,
+            state="disabled",
+            wrap="word",
+            background="#171b21",
+            foreground="#dce4ee",
+            insertbackground="#ffffff",
+            font=("Consolas", 9),
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
+        self._update_progress_log.pack(side="left", fill="both", expand=True)
+        scrollbar = ttk.Scrollbar(
+            log_frame,
+            orient="vertical",
+            command=self._update_progress_log.yview,
+        )
+        scrollbar.pack(side="right", fill="y")
+        self._update_progress_log.configure(yscrollcommand=scrollbar.set)
+        window.protocol("WM_DELETE_WINDOW", self._close_update_progress_window)
+        self._append_update_progress_log(
+            f"Downloading the installer for version {release.version}."
+        )
+
+    def _close_update_progress_window(self):
+        window = self._update_progress_window
+        self._update_progress_window = None
+        self._update_progress_bar = None
+        self._update_progress_label = None
+        self._update_progress_log = None
+        if window is not None:
+            try:
+                if window.winfo_exists():
+                    window.destroy()
+            except tk.TclError:
+                pass
+
+    def _append_update_progress_log(self, message):
+        log_widget = self._update_progress_log
+        if log_widget is None:
+            return
+        try:
+            if not log_widget.winfo_exists():
+                return
+            log_widget.configure(state="normal")
+            log_widget.insert("end", f"{datetime.now():%H:%M:%S}  {message}\n")
+            log_widget.see("end")
+            log_widget.configure(state="disabled")
+        except tk.TclError:
+            pass
+
+    def _show_update_download_progress(self, version, percent, downloaded, total):
         self.status_var.set(f"Downloading update {version}: {percent}%")
+        downloaded_mb = downloaded / (1024 * 1024)
+        total_mb = total / (1024 * 1024)
+        progress_message = (
+            f"{percent}% downloaded ({downloaded_mb:.1f} MB / {total_mb:.1f} MB)"
+        )
+        if self._update_progress_label is not None:
+            self._update_progress_label.set(progress_message)
+        if self._update_progress_bar is not None:
+            self._update_progress_bar.configure(value=percent)
+        self._append_update_progress_log(progress_message)
 
     def _update_download_completed(self, release, installer_path, error):
         self._update_download_in_progress = False
         if error is not None:
             self.status_var.set(f"Update download failed: {error}")
+            if self._update_progress_label is not None:
+                self._update_progress_label.set("Download failed.")
+            self._append_update_progress_log(f"Download failed: {error}")
             messagebox.showerror(APP_TITLE, error, parent=self.root)
             return
+        if self._update_progress_label is not None:
+            self._update_progress_label.set("Download verified. Starting installer...")
+        self._append_update_progress_log(
+            f"Version {release.version} downloaded and verified; starting installer."
+        )
+        self.root.update_idletasks()
         try:
             subprocess.Popen([str(installer_path)], close_fds=True)
         except OSError as exception:
             self.status_var.set(f"Could not launch the installer: {exception}")
+            if self._update_progress_label is not None:
+                self._update_progress_label.set("Could not start the installer.")
+            self._append_update_progress_log(
+                f"Could not launch the installer: {exception}"
+            )
             messagebox.showerror(APP_TITLE, str(exception), parent=self.root)
             return
         self.status_var.set(
@@ -1716,6 +1886,10 @@ class FloorballSketch:
             command=self._open_render_log_window,
         )
         self.render_log_button.pack(side="right", padx=(8, 0))
+        ttk.Label(
+            guidance,
+            text=f"Version {APP_VERSION}",
+        ).pack(side="right", padx=(8, 0))
 
         self.main_pane = ttk.Panedwindow(self.root, orient="vertical")
         self.main_pane.pack(fill="both", expand=True)
@@ -2432,14 +2606,169 @@ class FloorballSketch:
             key=lambda path: path.name.casefold(),
         ) if EXERCISE_JSON_DIR.is_dir() else []
 
+    def _saved_video_queue_exercises(self):
+        exercise_paths = self._example_exercise_paths()
+        exercise_names = []
+        local_firestore_paths = {}
+        for path in exercise_paths:
+            exercise_names.append(path.stem)
+            try:
+                with path.open("r", encoding="utf-8") as exercise_file:
+                    exercise = json.load(exercise_file)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                continue
+            if isinstance(exercise, dict):
+                document_id = exercise.get("firestore_exercise_id")
+                if (
+                    exercise.get("format") == "floorball-exercise"
+                    and isinstance(document_id, str)
+                    and document_id.strip()
+                ):
+                    local_firestore_paths[document_id.strip()] = path
+                if path.name.startswith("firestore_"):
+                    exercise_name = exercise.get("exercise_name")
+                    if isinstance(exercise_name, str) and exercise_name.strip():
+                        exercise_names[-1] = f"{exercise_name.strip()} (Firestore)"
+
+        for document_id, exercise in self._firestore_exercises_cache or ():
+            local_path = local_firestore_paths.get(document_id)
+            if local_path is not None:
+                storage_metadata = {
+                    key: deepcopy(exercise[key])
+                    for key in (
+                        "voice_storage_urls",
+                        "voice_storage_content_types",
+                    )
+                    if key in exercise
+                }
+                if storage_metadata:
+                    self._update_saved_exercise_metadata(
+                        local_path,
+                        storage_metadata,
+                    )
+                continue
+            path = self._cache_firestore_exercise_for_queue(
+                document_id,
+                exercise,
+            )
+            if path not in exercise_paths:
+                exercise_paths.append(path)
+                exercise_name = exercise.get("exercise_name")
+                if not isinstance(exercise_name, str) or not exercise_name.strip():
+                    exercise_name = path.stem
+                exercise_names.append(f"{exercise_name.strip()} (Firestore)")
+                local_firestore_paths[document_id] = path
+        return exercise_paths, exercise_names
+
+    @staticmethod
+    def _cache_firestore_exercise_for_queue(document_id, exercise):
+        if (
+            not isinstance(document_id, str)
+            or not document_id.strip()
+            or "/" in document_id
+            or "\\" in document_id
+        ):
+            raise ValueError("A Firestore exercise has an invalid document ID.")
+        if (
+            not isinstance(exercise, dict)
+            or exercise.get("format") != "floorball-exercise"
+        ):
+            raise ValueError("A Firestore exercise is not a valid saved exercise.")
+
+        EXERCISE_JSON_DIR.mkdir(parents=True, exist_ok=True)
+        safe_document_id = "".join(
+            character
+            if character.isalnum() or character in "-_"
+            else "_"
+            for character in document_id
+        )
+        base_name = f"firestore_{safe_document_id}"
+        destination = EXERCISE_JSON_DIR / f"{base_name}.json"
+        suffix = 2
+        existing_data = None
+        while destination.exists():
+            try:
+                with destination.open("r", encoding="utf-8") as exercise_file:
+                    candidate = json.load(exercise_file)
+            except (OSError, UnicodeError, json.JSONDecodeError):
+                candidate = None
+            if (
+                isinstance(candidate, dict)
+                and candidate.get("firestore_exercise_id") == document_id
+            ):
+                existing_data = candidate
+                break
+            destination = EXERCISE_JSON_DIR / f"{base_name}_{suffix}.json"
+            suffix += 1
+
+        data = deepcopy(exercise)
+        data["firestore_exercise_id"] = document_id
+        if existing_data is not None:
+            data.update({
+                key: value
+                for key, value in existing_data.items()
+                if key not in data
+            })
+            for key in (
+                "exercise_completed",
+                "gif_selected_quadrants",
+                "video_path_swedish",
+                "video_path_english",
+            ):
+                if key in existing_data:
+                    data[key] = existing_data[key]
+
+        temporary_path = destination.with_name(destination.name + ".tmp")
+        try:
+            with temporary_path.open("w", encoding="utf-8") as exercise_file:
+                json.dump(data, exercise_file, ensure_ascii=False, indent=2)
+            os.replace(temporary_path, destination)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+        return destination
+
     def _show_video_queue_dialog(self):
         if self._rendering_video:
             messagebox.showinfo(APP_TITLE, "A video render is already running.")
             return
-        exercise_paths = self._example_exercise_paths()
-        if not exercise_paths:
-            messagebox.showinfo(APP_TITLE, "Save exercises before adding them to a render queue.")
+        if (
+            self._firestore_exercises_loading
+            or (
+                self._firestore_exercises_cache is None
+                and self._firestore_exercises_cache_error is None
+            )
+        ):
+            self._video_queue_open_pending = True
+            self.status_var.set("Loading saved exercises from Firestore...")
+            self._start_firestore_exercises_load()
             return
+
+        exercise_paths, exercise_names = self._saved_video_queue_exercises()
+        if not exercise_paths:
+            if self._firestore_exercises_cache_error:
+                messagebox.showerror(
+                    APP_TITLE,
+                    "No local saved exercises were found, and Firestore could "
+                    "not be loaded:\n"
+                    f"{self._firestore_exercises_cache_error}",
+                    parent=self.root,
+                )
+            else:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    "No saved exercises were found locally or in Firestore. "
+                    "Save an exercise first.",
+                    parent=self.root,
+                )
+            return
+        if self._firestore_exercises_cache_error:
+            messagebox.showwarning(
+                APP_TITLE,
+                "Could not load Firestore exercises. The queue will show "
+                "local exercises only:\n"
+                f"{self._firestore_exercises_cache_error}",
+                parent=self.root,
+            )
 
         dialog = tk.Toplevel(self.root)
         dialog.title("Queue exercise videos")
@@ -2501,7 +2830,7 @@ class FloorballSketch:
                 "end",
                 iid=str(index),
                 values=(
-                    path.stem,
+                    exercise_names[index],
                     "",
                     "",
                     "",
@@ -2666,7 +2995,7 @@ class FloorballSketch:
                     if index in gif_areas_by_index
                     else "No GIF area for"
                 )
-                gif_area_status.set(f"{message} {exercise_paths[index].stem}")
+                gif_area_status.set(f"{message} {exercise_names[index]}")
             else:
                 gif_area_status.set(
                     f"GIF area set for {configured_count}/{len(selected_indices)} selected"
@@ -2868,6 +3197,8 @@ class FloorballSketch:
             return {"swedish": False, "english": False}
 
         legacy_voice_audio = exercise.get("voice_audio", "")
+        voice_storage_urls = exercise.get("voice_storage_urls", {})
+        exercise_id = exercise.get("firestore_exercise_id", "")
         status = {}
         for language, key, variable_name in (
             ("swedish", "voice_audio_swedish", "voice_audio_swedish_var"),
@@ -2881,11 +3212,35 @@ class FloorballSketch:
             audio_path = exercise.get(key, fallback)
             if isinstance(audio_path, str) and audio_path.strip():
                 resolved_path = _resolve_audio_path(audio_path.strip())
-                status[language] = bool(
+                local_ready = bool(
                     resolved_path and Path(resolved_path).is_file()
                 )
             else:
-                status[language] = False
+                local_ready = False
+            storage_field = (
+                key if isinstance(voice_storage_urls, dict) and key in voice_storage_urls
+                else (
+                    "voice_audio"
+                    if key not in exercise
+                    and isinstance(voice_storage_urls, dict)
+                    and "voice_audio" in voice_storage_urls
+                    else None
+                )
+            )
+            download_url = (
+                voice_storage_urls.get(storage_field)
+                if storage_field and isinstance(voice_storage_urls, dict)
+                else None
+            )
+            status[language] = local_ready or bool(
+                storage_field
+                and is_valid_voice_download_url(
+                    download_url,
+                    exercise_id,
+                    FIREBASE_STORAGE_BUCKET,
+                    storage_field,
+                )
+            )
         return status
 
     def _saved_exercise_completion_status(self, path):
@@ -2985,6 +3340,15 @@ class FloorballSketch:
             raise ValueError(f"'{path.name}' has invalid Firestore exercise ID metadata.")
         if not exercise["players"] and not exercise.get("queues"):
             raise ValueError(f"'{path.name}' does not contain any players or queues.")
+        voice_storage_urls = exercise.get("voice_storage_urls", {})
+        if not isinstance(voice_storage_urls, dict):
+            raise ValueError(f"'{path.name}' has invalid voice Storage metadata.")
+        voice_storage_content_types = exercise.get(
+            "voice_storage_content_types",
+            {},
+        )
+        if not isinstance(voice_storage_content_types, dict):
+            raise ValueError(f"'{path.name}' has invalid voice Storage metadata.")
 
         name = exercise.get("exercise_name", path.stem)
         if not isinstance(name, str) or not name.strip():
@@ -2993,6 +3357,9 @@ class FloorballSketch:
         if not isinstance(swedish_name, str):
             raise ValueError(f"'{path.name}' has invalid Swedish exercise name metadata.")
         audio_paths = {}
+        remote_voice_urls = {}
+        remote_voice_content_types = {}
+        voice_download_fields = {}
         legacy_voice_audio = exercise.get("voice_audio", "")
         for key, variable, label, fallback in (
             ("voice_intro", self.voice_intro_var, "Intro voice-over", ""),
@@ -3010,15 +3377,63 @@ class FloorballSketch:
             ),
             ("music_audio", self.music_audio_var, "Music", ""),
         ):
-            audio_path = exercise.get(key, fallback or variable.get().strip())
+            audio_path = exercise.get(
+                key,
+                fallback or variable.get().strip(),
+            )
             if not isinstance(audio_path, str):
                 raise ValueError(f"'{path.name}' has invalid {label} metadata.")
             audio_path = _resolve_audio_path(audio_path.strip())
-            if audio_path and not Path(audio_path).is_file():
-                raise FileNotFoundError(
-                    f"'{path.name}' refers to a missing {label} file:\n{audio_path}"
+            local_audio_path = audio_path if audio_path and Path(audio_path).is_file() else ""
+            if key == "music_audio":
+                if local_audio_path:
+                    audio_paths[key] = local_audio_path
+                elif audio_path:
+                    raise FileNotFoundError(
+                        f"'{path.name}' refers to a missing {label} file:\n"
+                        f"{audio_path}"
+                    )
+                else:
+                    audio_paths[key] = ""
+                continue
+
+            storage_field = (
+                key
+                if key in voice_storage_urls
+                else "voice_audio"
+                if key not in exercise and "voice_audio" in voice_storage_urls
+                else None
+            )
+            download_url = (
+                voice_storage_urls.get(storage_field)
+                if storage_field is not None
+                else None
+            )
+            if download_url and is_valid_voice_download_url(
+                download_url,
+                exercise.get("firestore_exercise_id", ""),
+                FIREBASE_STORAGE_BUCKET,
+                storage_field,
+            ):
+                audio_paths[key] = ""
+                remote_voice_urls[storage_field] = download_url
+                content_type = voice_storage_content_types.get(storage_field)
+                if content_type:
+                    remote_voice_content_types[storage_field] = content_type
+                voice_download_fields[key] = storage_field
+            elif local_audio_path:
+                audio_paths[key] = local_audio_path
+            elif download_url:
+                raise ValueError(
+                    f"'{path.name}' has an invalid Firebase URL for {label}."
                 )
-            audio_paths[key] = audio_path
+            elif audio_path:
+                raise FileNotFoundError(
+                    f"'{path.name}' refers to a missing {label} file:\n"
+                    f"{audio_path}"
+                )
+            else:
+                audio_paths[key] = ""
         if not audio_paths["music_audio"]:
             raise ValueError(f"Select a music file for '{path.name}' before rendering.")
 
@@ -3056,6 +3471,9 @@ class FloorballSketch:
             "name": name.strip(),
             "name_swedish": swedish_name.strip() or name.strip(),
             "firestore_exercise_id": exercise.get("firestore_exercise_id", ""),
+            "voice_storage_urls": remote_voice_urls,
+            "voice_storage_content_types": remote_voice_content_types,
+            "voice_download_fields": voice_download_fields,
             "video_speed_percent": float(speed) * 100,
             "pause_intervals": deepcopy(pause_intervals),
             "gif_selected_quadrants": gif_area,
@@ -3066,6 +3484,62 @@ class FloorballSketch:
         self._video_render_queue = queue
         self._video_render_queue_index = 0
         self._video_queue_blender = blender_executable
+        if any(item.get("voice_download_fields") for item in queue):
+            self._download_video_queue_voice_assets()
+            return
+        self._render_next_video_queue_item()
+
+    def _download_video_queue_voice_assets(self):
+        self._rendering_video = True
+        for label in (
+            "Create exercise video",
+            "Create quick preview",
+            "Create overview GIF",
+            "Queue saved exercise videos...",
+        ):
+            self.render_menu.entryconfigure(label, state="disabled")
+        self.status_var.set("Downloading voice files for queued exercises...")
+
+        def worker():
+            try:
+                for item in self._video_render_queue:
+                    download_fields = item.get("voice_download_fields", {})
+                    if not download_fields:
+                        continue
+                    exercise = download_voice_files(
+                        {
+                            "firestore_exercise_id": item["firestore_exercise_id"],
+                            "voice_storage_urls": item["voice_storage_urls"],
+                            "voice_storage_content_types": item[
+                                "voice_storage_content_types"
+                            ],
+                        },
+                        VOICE_OUTPUT_DIRECTORY,
+                        FIREBASE_STORAGE_BUCKET,
+                    )
+                    for target_field, storage_field in download_fields.items():
+                        item[target_field] = exercise[storage_field]
+                error = None
+            except (OSError, RuntimeError, ValueError) as exception:
+                error = str(exception)
+            self._schedule_update_callback(
+                self._video_queue_voice_downloads_completed,
+                error,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _video_queue_voice_downloads_completed(self, error):
+        if error is not None:
+            self._clear_video_render_queue()
+            self.status_var.set("Could not download voice files for the queue.")
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not download voice files from Firebase:\n{error}",
+                parent=self.root,
+            )
+            return
+        self._rendering_video = False
         self._render_next_video_queue_item()
 
     def _render_next_video_queue_item(self):
@@ -10615,10 +11089,11 @@ class FloorballSketch:
             try:
                 from firestore_exercise_store import save_exercise
 
-                saved_document_id = save_exercise(
+                saved_document_id, saved_exercise = save_exercise(
                     exercise,
                     FIREBASE_SERVICE_ACCOUNT_PATH,
                     FIREBASE_STORAGE_BUCKET,
+                    return_saved_exercise=True,
                 )
             except Exception as error:
                 self.root.after(
@@ -10631,7 +11106,7 @@ class FloorballSketch:
                 0,
                 self._firestore_exercise_save_succeeded,
                 saved_document_id,
-                exercise,
+                saved_exercise,
             )
 
         threading.Thread(target=save, daemon=True).start()
@@ -10750,6 +11225,9 @@ class FloorballSketch:
         ):
             if menu is not None:
                 self._populate_firestore_exercises_menu(menu, deleting=deleting)
+        if getattr(self, "_video_queue_open_pending", False):
+            self._video_queue_open_pending = False
+            self._show_video_queue_dialog()
 
     @staticmethod
     def _sort_firestore_exercises(exercises):
@@ -10986,6 +11464,15 @@ class FloorballSketch:
             json.dump(exercise, exercise_file, ensure_ascii=False, indent=2)
 
     def _load_exercise(self, selected_path=None, exercise_data=None, source_label=None):
+        if (
+            isinstance(exercise_data, dict)
+            and exercise_data.get("voice_storage_urls")
+        ):
+            self._download_firestore_exercise_voice_files(
+                exercise_data,
+                source_label,
+            )
+            return
         if exercise_data is None:
             if selected_path is None:
                 initial_directory = (
@@ -11433,6 +11920,54 @@ class FloorballSketch:
         self._update_firebase_upload_menu_state()
         exercise_source = path.name if path is not None else source_label
         self.status_var.set(f"Loaded exercise from {exercise_source}.")
+
+    def _download_firestore_exercise_voice_files(
+        self,
+        exercise_data,
+        source_label,
+    ):
+        self.status_var.set("Downloading voice files from Firebase...")
+
+        def worker():
+            try:
+                downloaded_exercise = download_voice_files(
+                    exercise_data,
+                    VOICE_OUTPUT_DIRECTORY,
+                    FIREBASE_STORAGE_BUCKET,
+                )
+                downloaded_exercise.pop("voice_storage_urls", None)
+                downloaded_exercise.pop("voice_storage_content_types", None)
+                error = None
+            except (OSError, RuntimeError, ValueError) as exception:
+                downloaded_exercise = None
+                error = str(exception)
+            self._schedule_update_callback(
+                self._firestore_exercise_voice_files_downloaded,
+                downloaded_exercise,
+                source_label,
+                error,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _firestore_exercise_voice_files_downloaded(
+        self,
+        exercise_data,
+        source_label,
+        error,
+    ):
+        if error is not None:
+            self.status_var.set("Could not download the exercise voice files.")
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not download voice files from Firebase:\n{error}",
+                parent=self.root,
+            )
+            return
+        self._load_exercise(
+            exercise_data=exercise_data,
+            source_label=source_label,
+        )
 
     @staticmethod
     def _find_blender_executable():

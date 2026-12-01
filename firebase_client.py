@@ -1,3 +1,4 @@
+import os
 import threading
 from pathlib import Path
 
@@ -16,7 +17,8 @@ _APP_LOCK = threading.Lock()
 
 def get_firebase_app(service_account_path, storage_bucket):
     credential_path = Path(service_account_path)
-    if not credential_path.is_file():
+    running_on_cloud_run = bool(os.environ.get("K_SERVICE"))
+    if not credential_path.is_file() and not running_on_cloud_run:
         raise FileNotFoundError(
             f"Firebase service-account file was not found:\n{credential_path}"
         )
@@ -42,7 +44,11 @@ def get_firebase_app(service_account_path, storage_bucket):
         try:
             app = firebase_admin.get_app(APP_NAME)
         except ValueError:
-            credential = credentials.Certificate(str(credential_path))
+            credential = (
+                credentials.Certificate(str(credential_path))
+                if credential_path.is_file()
+                else credentials.ApplicationDefault()
+            )
             app = firebase_admin.initialize_app(
                 credential,
                 {"storageBucket": bucket_name},

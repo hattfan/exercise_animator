@@ -111,6 +111,10 @@ Renders, voices, and saved exercise JSON files are kept under
 `%LOCALAPPDATA%\ExerciseAnimator`; existing local exercises are preserved when
 the app is updated or uninstalled. Installers do not bundle local exercise files.
 User-saved exercises are stored in the Firestore `exerciseAnimator` collection.
+Voice MP3s for these exercises are stored in Firebase Storage at a stable
+exercise-and-language path, so saving a replacement updates the existing voice
+file. Other users download and cache the current voice files under
+`%LOCALAPPDATA%\ExerciseAnimator\voices`.
 Firestore features look for the service-account JSON beside
 `ExerciseAnimator.exe` in the installation directory, for example
 `%LOCALAPPDATA%\Programs\ExerciseAnimator\coacharn-5d339-firebase-adminsdk-vlui8-5534a3df2c.json`.
