@@ -3,7 +3,7 @@ import math
 import os
 import threading
 from datetime import datetime
-from copy import deepcopy
+from copy import copy, deepcopy
 from pathlib import Path
 import shutil
 import subprocess
@@ -13,6 +13,19 @@ from tkinter import filedialog, messagebox, simpledialog, ttk
 from PIL import Image, ImageDraw, ImageFont, ImageTk
 from tkfontawesome import icon_to_image
 
+from app_paths import (
+    get_application_directory,
+    IS_FROZEN,
+    RESOURCE_DIRECTORY,
+    get_user_data_directory,
+)
+from firebase_client import FIREBASE_SERVICE_ACCOUNT_PATH, FIREBASE_STORAGE_BUCKET
+from app_updater import (
+    download_release_installer,
+    get_latest_release,
+    record_update_check,
+    update_check_is_due,
+)
 from local_ai import (
     DEFAULT_OLLAMA_MODEL,
     build_movement_plan,
@@ -20,7 +33,13 @@ from local_ai import (
     request_movement_suggestion,
     translate_to_english,
 )
-from elevenlabs_client import generate_speech, list_voices
+from elevenlabs_client import (
+    DEFAULT_VOICE_NAME,
+    find_default_voice,
+    generate_speech_with_pause,
+    get_api_key,
+    list_voices,
+)
 from ollama_service import ensure_ollama_server
 
 
@@ -30,25 +49,44 @@ RINK_HEIGHT_M = 14.95
 CANVAS_REFERENCE_WIDTH = 700.0
 CANVAS_REFERENCE_HEIGHT = 350.0
 FRAME_RATE = 24
+GIF_FRAME_RATE = 8
+GIF_COURT_QUADRANTS = (
+    "top_left",
+    "top_right",
+    "bottom_left",
+    "bottom_right",
+)
+GIF_HALF_COURT_OVERLAP = 0.05
+VIDEO_TEXT_SIZE_MULTIPLIER = 1.5
+AUDIO_PREVIEW_MIXER_BUFFER = 2048
 LABEL_INTRO_DURATION_SECONDS = 3.0
-FAST_PREVIEW_FRAME_STEP = 4
+FAST_PREVIEW_FRAME_STEP = 8
 FULL_RINK_RUN_SECONDS = 8
 MOVEMENT_TIME_MULTIPLIER = 1.5
 TIMELINE_SCALE_VERSION = 3
 BALL_SPEED_MULTIPLIER = 2.0
 PASS_STILL_ANTICIPATION_FRAMES = 12
+BALL_TO_SPACE = "BALL_TO_SPACE"
+BALL_MOVE_TYPES = ("PASS", "DRIBBLE", "SHOT", "STEAL", BALL_TO_SPACE)
+STEAL_MOVEMENT_ONLY = "Movement only"
 RUN_ACTION_ANTICIPATION_FRAMES = 13
 GOALIE_SAVE_DISTANCE_M = 1.5
 GOALIE_SAVE_END_DELAY_FRAMES = 14
 QUEUE_ICON_SCALE = 1.15
 MARGIN = 32
-DEFAULT_BACKGROUND = Path(__file__).with_name("tom.jpg")
-EXERCISE_JSON_DIR = Path(__file__).with_name("exercise_json")
-BLENDER_TEMPLATE = Path(__file__).with_name("template.blend")
-RENDER_OUTPUT_DIRECTORY = Path(__file__).with_name("renders")
-BLENDER_SESSION_DIRECTORY = Path(__file__).with_name("blender_sessions")
-COACHEN_LOGO = Path(__file__).with_name("Coachen_logo_green_white.png")
-DEFAULT_MUSIC = Path(__file__).with_name("music.mp3")
+USER_DATA_DIRECTORY = get_user_data_directory()
+APPLICATION_DIRECTORY = get_application_directory()
+APP_VERSION = (RESOURCE_DIRECTORY / "app_version.txt").read_text(
+    encoding="ascii"
+).strip()
+DEFAULT_BACKGROUND = RESOURCE_DIRECTORY / "tom.jpg"
+EXERCISE_JSON_DIR = USER_DATA_DIRECTORY / "exercise_json"
+BLENDER_TEMPLATE = RESOURCE_DIRECTORY / "template.blend"
+RENDER_OUTPUT_DIRECTORY = USER_DATA_DIRECTORY / "renders"
+VOICE_OUTPUT_DIRECTORY = USER_DATA_DIRECTORY / "voices"
+BLENDER_SESSION_DIRECTORY = USER_DATA_DIRECTORY / "blender_sessions"
+COACHEN_LOGO = RESOURCE_DIRECTORY / "Coachen_logo_green_white.png"
+DEFAULT_MUSIC = RESOURCE_DIRECTORY / "music.mp3"
 INTRO_DURATION_SECONDS = 3.0
 OUTRO_DURATION_SECONDS = 5.0
 GOAL_PLACEMENT_LABELS = {
@@ -70,6 +108,143 @@ PLAYER_TEAM_COLORS = {
     "Y": "#e0b400",
 }
 PLAYER_TEAM_NAMES = {"R": "red", "B": "blue", "Y": "yellow"}
+
+
+def cone_line_positions(start, pointer, span_fraction, count):
+    dx = (pointer[0] - start[0]) * RINK_WIDTH_M
+    dy = (pointer[1] - start[1]) * RINK_HEIGHT_M
+    if max(abs(dx), abs(dy)) < 0.1:
+        return []
+
+    horizontal = abs(dx) >= abs(dy)
+    axis_delta = dx if horizontal else dy
+    direction = 1 if axis_delta > 0 else -1
+    axis_start = start[0] if horizontal else start[1]
+    if direction > 0:
+        axis_start = max(0.0, min(1.0 - span_fraction, axis_start))
+    else:
+        axis_start = max(span_fraction, min(1.0, axis_start))
+    axis_end = axis_start + direction * span_fraction
+    perpendicular = start[1] if horizontal else start[0]
+    perpendicular = max(0.0, min(1.0, perpendicular))
+
+    positions = []
+    for index in range(count):
+        fraction = index / (count - 1) if count > 1 else 0.5
+        axis_position = axis_start + (axis_end - axis_start) * fraction
+        positions.append(
+            (axis_position, perpendicular)
+            if horizontal
+            else (perpendicular, axis_position)
+        )
+    return positions
+
+
+def _active_data_directory():
+    return USER_DATA_DIRECTORY if IS_FROZEN else Path(__file__).resolve().parent
+
+
+def _resolve_audio_path(audio_path):
+    if not audio_path:
+        return ""
+    path = Path(audio_path).expanduser()
+    if path.is_absolute():
+        return str(path)
+    if path.parts and path.parts[0].casefold() == "voices":
+        return str((VOICE_OUTPUT_DIRECTORY.parent / path).resolve())
+    if path.is_file():
+        return str(path.resolve())
+    data_directory = _active_data_directory()
+    for directory in (data_directory, RESOURCE_DIRECTORY):
+        candidate = directory / path
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return str((data_directory / path).resolve())
+
+
+def _portable_audio_path(audio_path):
+    if not audio_path:
+        return ""
+    resolved_path = Path(_resolve_audio_path(audio_path)).resolve()
+    try:
+        relative_path = resolved_path.relative_to(VOICE_OUTPUT_DIRECTORY.resolve())
+    except ValueError:
+        return str(audio_path)
+    return "./voices/" + relative_path.as_posix()
+
+
+def _portable_video_path(video_path):
+    if not video_path:
+        return ""
+    resolved_path = Path(video_path).expanduser().resolve()
+    try:
+        relative_path = resolved_path.relative_to(_active_data_directory().resolve())
+    except ValueError:
+        return str(resolved_path)
+    return "./" + relative_path.as_posix()
+
+
+def _resolve_video_path(video_path):
+    if not video_path:
+        return ""
+    path = Path(video_path).expanduser()
+    if path.is_absolute():
+        return str(path.resolve())
+    data_directory = _active_data_directory()
+    for directory in (data_directory, RESOURCE_DIRECTORY):
+        candidate = directory / path
+        if candidate.is_file():
+            return str(candidate.resolve())
+    return str((data_directory / path).resolve())
+
+
+def _exercise_file_stem(exercise_name):
+    file_stem = "".join(
+        character if character.isalnum() or character in " _-" else "_"
+        for character in exercise_name
+    ).strip(" _-")
+    file_stem = file_stem or "Floorball exercise"
+    if file_stem.upper() in {
+        "CON", "PRN", "AUX", "NUL",
+        *(f"COM{number}" for number in range(1, 10)),
+        *(f"LPT{number}" for number in range(1, 10)),
+    }:
+        file_stem += "_exercise"
+    return file_stem
+
+
+def _write_rendered_video_paths(path, output_paths, exercise_data=None):
+    path = Path(path)
+    if len(output_paths) != 2:
+        raise ValueError("Both Swedish and English exercise videos are required.")
+
+    if path.is_file():
+        with path.open("r", encoding="utf-8") as exercise_file:
+            data = json.load(exercise_file)
+        if (
+            not isinstance(data, dict)
+            or data.get("format") != "floorball-exercise"
+        ):
+            raise ValueError(f"'{path.name}' is not a valid saved exercise.")
+    elif exercise_data is not None:
+        data = deepcopy(exercise_data)
+        if not isinstance(data, dict) or data.get("format") != "floorball-exercise":
+            raise ValueError("The render snapshot is not a valid saved exercise.")
+        path.parent.mkdir(parents=True, exist_ok=True)
+    else:
+        raise FileNotFoundError(f"Exercise JSON file was not found:\n{path}")
+
+    data["video_path_swedish"] = _portable_video_path(output_paths[0])
+    data["video_path_english"] = _portable_video_path(output_paths[1])
+    temporary_path = path.with_name(path.name + ".tmp")
+    try:
+        with temporary_path.open("w", encoding="utf-8") as exercise_file:
+            json.dump(data, exercise_file, ensure_ascii=False, indent=2)
+        os.replace(temporary_path, path)
+    finally:
+        if temporary_path.exists():
+            temporary_path.unlink()
+    return data
 
 
 def _create_video_card(output_path, exercise_name=None):
@@ -130,6 +305,35 @@ def _create_video_intro(output_path, exercise_name):
     _create_video_card(output_path, exercise_name)
 
 
+def _compose_english_exercise_text(english_name, narration):
+    narration = narration.strip()
+    lines = narration.splitlines()
+    if lines and lines[0].strip().casefold().startswith(
+        ("exercise name:", "exercise:")
+    ):
+        narration = "\n".join(lines[1:]).strip()
+    if not english_name.strip():
+        return narration
+    title = f"Exercise name: {english_name.strip()}."
+    return f"{title}\n\n{narration}" if narration else title
+
+
+def _english_exercise_name_from_text(text):
+    first_line = text.strip().splitlines()[0] if text.strip() else ""
+    if not first_line.casefold().startswith(("exercise name:", "exercise:")):
+        return ""
+    return first_line.partition(":")[2].strip().rstrip(".")
+
+
+def _english_narration_from_text(text):
+    lines = text.strip().splitlines()
+    if lines and lines[0].strip().casefold().startswith(
+        ("exercise name:", "exercise:")
+    ):
+        return "\n".join(lines[1:]).strip()
+    return text.strip()
+
+
 def _create_video_outro(output_path):
     _create_video_card(output_path)
 
@@ -187,6 +391,48 @@ def _image_region_bounds(selection):
     raise ValueError("Invalid image court region selection.")
 
 
+def _gif_court_crop_bounds(selected_quadrants=None):
+    if selected_quadrants is None:
+        selected_quadrants = GIF_COURT_QUADRANTS
+    if not isinstance(selected_quadrants, (list, tuple, set, frozenset)):
+        raise ValueError("Invalid GIF court quadrant selection.")
+    selected_quadrants = set(selected_quadrants)
+    if not selected_quadrants or not selected_quadrants.issubset(
+        GIF_COURT_QUADRANTS
+    ):
+        raise ValueError("Select at least one valid court quadrant for the GIF.")
+
+    quadrant_bounds = [
+        _image_region_bounds({
+            "court_region": "quarter",
+            "court_quadrant": quadrant,
+        })
+        for quadrant in GIF_COURT_QUADRANTS
+        if quadrant in selected_quadrants
+    ]
+    bounds = (
+        min(bounds[0] for bounds in quadrant_bounds),
+        min(bounds[1] for bounds in quadrant_bounds),
+        max(bounds[2] for bounds in quadrant_bounds),
+        max(bounds[3] for bounds in quadrant_bounds),
+    )
+    if selected_quadrants == {"top_left", "bottom_left"}:
+        return (
+            bounds[0],
+            bounds[1],
+            min(1.0, bounds[2] + GIF_HALF_COURT_OVERLAP),
+            bounds[3],
+        )
+    if selected_quadrants == {"top_right", "bottom_right"}:
+        return (
+            max(0.0, bounds[0] - GIF_HALF_COURT_OVERLAP),
+            bounds[1],
+            bounds[2],
+            bounds[3],
+        )
+    return bounds
+
+
 def _crop_generated_image(image_path, selection):
     bounds = _image_region_bounds(selection)
     if bounds == (0.0, 0.0, 1.0, 1.0):
@@ -213,9 +459,99 @@ def _movement_arrow_orders_completed_by_frame(movements, frame):
         order = int(move["order"])
         if move["type"] not in ("PASS", "SHOT"):
             player_orders.add(order)
-        if move["type"] in ("PASS", "DRIBBLE", "SHOT"):
+        if move["type"] in BALL_MOVE_TYPES:
             ball_orders.add(order)
     return player_orders, ball_orders
+
+
+def _create_overview_gif(frame_directory, output_path, selected_quadrants=None):
+    frame_directory = Path(frame_directory)
+    output_path = Path(output_path)
+    crop_bounds = _gif_court_crop_bounds(selected_quadrants)
+    frame_paths = sorted(
+        frame_directory.glob("overview_*.png"),
+        key=lambda path: int(path.stem.rsplit("_", 1)[1]),
+    )
+    if not frame_paths:
+        raise FileNotFoundError(
+            f"Blender did not create overview GIF frames in {frame_directory}."
+        )
+
+    import imageio_ffmpeg
+
+    manifest_path = frame_directory / "overview_frames.ffconcat"
+    manifest_lines = ["ffconcat version 1.0"]
+    frame_duration = 1.0 / GIF_FRAME_RATE
+    for frame_path in frame_paths:
+        manifest_frame_name = frame_path.name
+        if crop_bounds != (0.0, 0.0, 1.0, 1.0):
+            with Image.open(frame_path) as frame:
+                width, height = frame.size
+                left, top, right, bottom = crop_bounds
+                cropped_frame = frame.crop((
+                    round(left * width),
+                    round(top * height),
+                    round(right * width),
+                    round(bottom * height),
+                ))
+                manifest_frame_name = f"gif_{frame_path.name}"
+                cropped_frame.save(
+                    frame_directory / manifest_frame_name,
+                    format="PNG",
+                )
+        manifest_lines.extend(
+            (
+                f"file '{manifest_frame_name}'",
+                f"duration {frame_duration:.9f}",
+            )
+        )
+    manifest_path.write_text(
+        "\n".join(manifest_lines) + "\n",
+        encoding="ascii",
+    )
+
+    palette_filter = (
+        "[0:v]split[frames][palette_src];"
+        "[palette_src]palettegen=max_colors=128:stats_mode=diff[palette];"
+        "[frames][palette]paletteuse=dither=none"
+    )
+    command = [
+        imageio_ffmpeg.get_ffmpeg_exe(),
+        "-hide_banner",
+        "-loglevel",
+        "error",
+        "-y",
+        "-f",
+        "concat",
+        "-safe",
+        "0",
+        "-i",
+        str(manifest_path),
+        "-filter_complex",
+        palette_filter,
+        "-fps_mode",
+        "vfr",
+        "-loop",
+        "0",
+        str(output_path),
+    ]
+    try:
+        result = subprocess.run(
+            command,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.PIPE,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    finally:
+        manifest_path.unlink(missing_ok=True)
+    if result.returncode:
+        error_detail = result.stderr.strip()
+        raise RuntimeError(
+            f"FFmpeg exited with code {result.returncode}."
+            + (f"\n{error_detail}" if error_detail else "")
+        )
+    return output_path
 
 
 def _compose_exercise_video(
@@ -226,9 +562,17 @@ def _compose_exercise_video(
     music_audio,
     pause_intervals=(),
     fast_preview=False,
+    output_language=None,
 ):
     import moviepy
-    from moviepy import AudioFileClip, CompositeAudioClip, ImageClip, VideoFileClip, concatenate_videoclips
+    from moviepy import (
+        AudioFileClip,
+        CompositeAudioClip,
+        ImageClip,
+        ImageSequenceClip,
+        VideoFileClip,
+        concatenate_videoclips,
+    )
 
     output_directory = Path(render_directory)
     logo_path = COACHEN_LOGO
@@ -241,25 +585,43 @@ def _compose_exercise_video(
     _create_video_outro(outro_image_path)
     overview_path = output_directory / "overview.mp4"
     action_path = output_directory / "action.mp4"
-    for video_path in (overview_path, action_path):
-        if not video_path.is_file():
-            raise FileNotFoundError(f"Blender did not create the expected camera video: {video_path}")
 
     video_sources = []
     audio_sources = []
     final_video = None
     audio_mix = None
     try:
-        overview_source = VideoFileClip(str(overview_path)).without_audio()
-        action_source = VideoFileClip(str(action_path)).without_audio()
-        video_sources.extend((overview_source, action_source))
-        overview = overview_source
-        action = action_source
         if fast_preview:
             preview_fps = FRAME_RATE / FAST_PREVIEW_FRAME_STEP
-            overview = overview_source.with_fps(preview_fps, change_duration=True)
-            action = action_source.with_fps(preview_fps, change_duration=True)
-            video_sources.extend((overview, action))
+            frame_sequences = []
+            for camera_name in ("overview", "action"):
+                frame_directory = output_directory / f"viewport_{camera_name}_frames"
+                frame_paths = sorted(frame_directory.glob(f"{camera_name}*.jpg"))
+                if not frame_paths:
+                    raise FileNotFoundError(
+                        f"Blender did not create viewport frame images in "
+                        f"{frame_directory}"
+                    )
+                frame_sequences.append(
+                    ImageSequenceClip(
+                        [str(frame_path) for frame_path in frame_paths],
+                        fps=preview_fps,
+                    )
+                )
+                video_sources.append(frame_sequences[-1])
+            overview_source, action_source = frame_sequences
+        else:
+            for video_path in (overview_path, action_path):
+                if not video_path.is_file():
+                    raise FileNotFoundError(
+                        "Blender did not create the expected camera video: "
+                        f"{video_path}"
+                    )
+            overview_source = VideoFileClip(str(overview_path)).without_audio()
+            action_source = VideoFileClip(str(action_path)).without_audio()
+            video_sources.extend((overview_source, action_source))
+        overview = overview_source
+        action = action_source
         overview_with_pauses = _insert_video_pauses(overview, pause_intervals, moviepy)
         if overview_with_pauses is not overview:
             overview = overview_with_pauses
@@ -335,6 +697,8 @@ def _compose_exercise_video(
             for character in exercise_name
         ).strip().replace(" ", "_")
         suffix = "_preview" if fast_preview else ""
+        if output_language:
+            suffix = f"_{output_language}{suffix}"
         output_path = output_directory / f"{safe_name or 'exercise'}{suffix}.mp4"
         final_video.write_videofile(
             str(output_path),
@@ -423,18 +787,48 @@ def infer_ball_assignments(moves):
         while pending_transfers and pending_transfers[0][0] <= start:
             frame, order, ball_id, receiver = pending_transfers.pop(0)
             owners[ball_id] = (receiver, frame, order)
-        if move["type"] not in ("PASS", "DRIBBLE", "SHOT"):
+        if move["type"] not in BALL_MOVE_TYPES:
             continue
+        if move["type"] == "STEAL" and move.get("transfer_ball") is False:
+            continue
+        owner_player = (
+            move.get("target_player")
+            if move["type"] == "STEAL"
+            else move["player"]
+        )
+        requested_ball_id = (
+            move.get("ball_id")
+            if move["type"] in ("STEAL", BALL_TO_SPACE)
+            else None
+        )
         candidates = [
             (acquired, index, ball_id)
             for index, (ball_id, (player, acquired, _)) in enumerate(owners.items())
-            if player == move["player"] and acquired <= start
+            if (
+                move["type"] == BALL_TO_SPACE
+                and (
+                    ball_id == requested_ball_id
+                    if requested_ball_id is not None
+                    else player == owner_player
+                )
+                or move["type"] != BALL_TO_SPACE
+                and player == owner_player
+                and (
+                    requested_ball_id is None
+                    or ball_id == requested_ball_id
+                )
+            )
+            and acquired <= start
         ]
         if not candidates:
             incoming_index = next(
                 (
                     index for index, transfer in enumerate(pending_transfers)
-                    if transfer[3] == move["player"]
+                    if transfer[3] == owner_player
+                    and (
+                        requested_ball_id is None
+                        or transfer[2] == requested_ball_id
+                    )
                 ),
                 None,
             )
@@ -445,14 +839,20 @@ def infer_ball_assignments(moves):
         if candidates:
             ball_id = max(candidates)[2]
         else:
-            ball_id = f"Ball{len(balls) + 1}"
-            balls.append({
+            if requested_ball_id is not None and requested_ball_id in owners:
+                continue
+            ball_id = requested_ball_id or f"Ball{len(balls) + 1}"
+            ball_record = {
                 "id": ball_id,
-                "player": move["player"],
+                "player": owner_player,
                 "start_frame": start,
-            })
-            owners[ball_id] = (move["player"], start, len(owners))
-        if move["type"] == "PASS" and move.get("receiver"):
+            }
+            if move["type"] == BALL_TO_SPACE:
+                ball_record["player"] = None
+                ball_record["position"] = list(move["points"][0])
+            balls.append(ball_record)
+            owners[ball_id] = (owner_player, start, len(owners))
+        if move["type"] == "PASS":
             transfer_index += 1
             duration = max(1, int(move["end_frame"]) - start)
             travel_duration = max(1, round(duration / BALL_SPEED_MULTIPLIER))
@@ -460,8 +860,18 @@ def infer_ball_assignments(moves):
                 start + travel_duration,
                 int(move["order"]) * 10000 + transfer_index,
                 ball_id,
-                move["receiver"],
+                move.get("receiver"),
             ))
+        elif move["type"] == "STEAL":
+            transfer_index += 1
+            pending_transfers.append((
+                int(move["end_frame"]),
+                int(move["order"]) * 10000 + transfer_index,
+                ball_id,
+                move["player"],
+            ))
+        elif move["type"] == BALL_TO_SPACE:
+            owners[ball_id] = (None, start, len(owners))
         elif move["type"] == "SHOT":
             owners[ball_id] = (None, start, len(owners))
     return balls
@@ -483,6 +893,7 @@ class FloorballSketch:
         self.label_intro_delay_applied = True
         self.pause_intervals = []
         self.undo_stack = []
+        self.redo_stack = []
         self.background_path = DEFAULT_BACKGROUND
         self.background_source = Image.open(self.background_path).convert("RGB")
         self.background_photo = None
@@ -514,7 +925,7 @@ class FloorballSketch:
         self.view_zoom_var = tk.StringVar(value="100%")
         self.timeline_drag = None
         self.timeline_marquee = None
-        self.timeline_ripple_var = tk.BooleanVar(value=True)
+        self.timeline_ripple_var = tk.BooleanVar(value=False)
         self.selected_timeline_move = None
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
@@ -529,9 +940,10 @@ class FloorballSketch:
         self._playback_pause_remaining = 0
         self._playback_pause_elapsed = 0
         self._playback_pause_seek_index = None
-        self.sound_preview_enabled = False
+        self.sound_preview_enabled = True
         self._audio_preview_backend = None
         self._audio_preview_path = None
+        self._audio_preview_start_seconds = 0.0
         self._audio_preview_paused = False
         self._suppress_audio_frame_sync = False
         self._button_icon_images = {}
@@ -539,12 +951,30 @@ class FloorballSketch:
         self.current_move_type = tk.StringVar(value="RUN")
         self.shot_outcome_var = tk.StringVar(value="Goal")
         self.receiver_var = tk.StringVar(value="—")
+        self.pass_to_area_selected = False
+        self.steal_ball_var = tk.StringVar(value=STEAL_MOVEMENT_ONLY)
+        self.move_ball_var = tk.StringVar(value="")
         self.direct_pass_var = tk.BooleanVar(value=False)
         self.flip_pass_var = tk.BooleanVar(value=False)
         self.order_var = tk.IntVar(value=1)
         self.exercise_name_var = tk.StringVar(value="Floorball exercise")
+        self.exercise_name_swedish_var = tk.StringVar(value="")
+        self.exercise_name_english_var = tk.StringVar(value="")
+        self.firestore_exercise_id_var = tk.StringVar(value="")
+        self.exercise_video_paths = {"swedish": "", "english": ""}
+        self._loaded_exercise_json_path = None
+        self.exercise_completed = False
+        self._latest_render_firestore_id = ""
+        self._firebase_uploading = False
+        self._firestore_exercise_saving = False
+        self._firestore_exercises_cache = None
+        self._firestore_exercises_cache_error = None
+        self._firestore_exercises_loading = False
+        self._firestore_exercises_pending_changes = {}
         self.goal_placement_var = tk.StringVar(value="None")
         self.voice_audio_var = tk.StringVar(value="")
+        self.voice_audio_swedish_var = tk.StringVar(value="")
+        self.voice_audio_english_var = tk.StringVar(value="")
         self.voice_intro_var = tk.StringVar(value="")
         self.voice_audio_text_source = ""
         self.voice_audio_text_english = ""
@@ -555,32 +985,210 @@ class FloorballSketch:
             value=str(DEFAULT_MUSIC) if DEFAULT_MUSIC.is_file() else ""
         )
         self._rendering_video = False
+        self._custom_blender_session = None
         self._video_render_queue = []
         self._video_render_queue_index = 0
         self._video_queue_blender = None
+        self._render_log_lines = []
+        self._render_log_path = None
+        self._render_log_offset = 0
+        self._render_log_active = False
+        self._render_log_after_id = None
+        self._render_log_window = None
+        self._render_log_text = None
         self.status_var = tk.StringVar(value="Select or place players, then draw a movement path.")
+        self._update_check_in_progress = False
+        self._update_download_in_progress = False
+        self._update_check_cache_path = USER_DATA_DIRECTORY / "update_check.txt"
 
         self._apply_dark_theme()
         self._build_ui()
+        self._update_firebase_upload_menu_state()
+        self._shortcut_toast_generation = 0
+        self.shortcut_toast_label = tk.Label(
+            self.root,
+            bg="#303640",
+            fg="#f2f4f8",
+            padx=14,
+            pady=9,
+            font=("Segoe UI", 10, "bold"),
+            highlightthickness=1,
+            highlightbackground="#566273",
+        )
         self._bind_canvas()
-        self._space_bindtag = "FloorballPlayback"
+        self._keyboard_bindtag = "FloorballKeyboardShortcuts"
         self.root.bind_class(
-            self._space_bindtag,
+            self._keyboard_bindtag,
             "<KeyPress-space>",
             self._space_playback,
         )
-        self._install_space_bindtag(self.root)
+        self.root.bind_class(
+            self._keyboard_bindtag,
+            "<Control-p>",
+            self._toggle_start_move_at_playhead,
+        )
+        shortcut_bindings = (
+            ("<Control-h>", self._hide_arrows_shortcut),
+            ("<Control-H>", self._hide_arrows_shortcut),
+            ("<Control-u>", self._unhide_arrows_shortcut),
+            ("<Control-U>", self._unhide_arrows_shortcut),
+            ("<Control-y>", self._redo),
+            ("<Control-Y>", self._redo),
+        )
+        for sequence, callback in shortcut_bindings:
+            self.root.bind_class(self._keyboard_bindtag, sequence, callback)
+        self._install_keyboard_bindtag(self.root)
         self.root.bind_all("<Escape>", self._cancel_redraw)
         self.root.bind_all("<Control-z>", self._undo)
         self.root.bind_all("<Control-Z>", self._undo)
+        self.root.bind_all("<Control-p>", self._toggle_start_move_at_playhead)
+        for sequence, callback in shortcut_bindings:
+            self.root.bind_all(sequence, callback)
         self.frame_var.trace_add("write", self._frame_changed)
         self.voice_audio_var.trace_add("write", self._voice_audio_changed)
+        self.voice_audio_swedish_var.trace_add(
+            "write",
+            self._language_audio_paths_changed,
+        )
+        self.voice_audio_english_var.trace_add(
+            "write",
+            self._language_audio_paths_changed,
+        )
         self._update_sound_preview_button()
         self._update_play_button()
         self._draw()
         self.root.bind_all("<Map>", self._decorate_mapped_button, add="+")
         self.root.after_idle(self._decorate_existing_buttons)
+        self.root.after_idle(self._start_firestore_exercises_load)
         self._start_ollama_server()
+        self.root.after(3000, self._check_for_updates)
+
+    def _schedule_update_callback(self, callback, *args):
+        try:
+            self.root.after(0, callback, *args)
+        except tk.TclError:
+            pass
+
+    def _check_for_updates(self, manual=False):
+        if not IS_FROZEN:
+            if manual:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    "Update checks are available in the installed app.",
+                    parent=self.root,
+                )
+            return
+        if self._update_check_in_progress or self._update_download_in_progress:
+            return
+        if not manual and not update_check_is_due(self._update_check_cache_path):
+            return
+
+        self._update_check_in_progress = True
+
+        def worker():
+            try:
+                release = get_latest_release(APP_VERSION)
+                record_update_check(self._update_check_cache_path)
+                error = None
+            except (OSError, RuntimeError, ValueError) as exception:
+                release = None
+                error = str(exception)
+            self._schedule_update_callback(
+                self._update_check_completed,
+                release,
+                error,
+                manual,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _update_check_completed(self, release, error, manual):
+        self._update_check_in_progress = False
+        if error is not None:
+            self._update_ball_to_space_control()
+            self.status_var.set(f"Update check failed: {error}")
+            if manual:
+                messagebox.showwarning(APP_TITLE, error, parent=self.root)
+            return
+        if release is None:
+            if manual:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    f"You are using the latest version ({APP_VERSION}).",
+                    parent=self.root,
+                )
+            return
+
+        size_mb = release.size / (1024 * 1024)
+        should_update = messagebox.askyesno(
+            APP_TITLE,
+            f"Version {release.version} is available "
+            f"({size_mb:.0f} MB).\n\n"
+            "Download and install it now? The app will close to run the installer. "
+            "Save your exercise first.",
+            parent=self.root,
+        )
+        if should_update:
+            self._download_update(release)
+
+    def _download_update(self, release):
+        if self._update_download_in_progress:
+            return
+        self._update_download_in_progress = True
+        self.status_var.set(f"Downloading update {release.version}...")
+        last_reported_percent = [-1]
+
+        def report_progress(downloaded, total):
+            percent = min(100, downloaded * 100 // total)
+            if percent == last_reported_percent[0] or (
+                percent % 5 != 0 and percent != 100
+            ):
+                return
+            last_reported_percent[0] = percent
+            self._schedule_update_callback(
+                self._show_update_download_progress,
+                release.version,
+                percent,
+            )
+
+        def worker():
+            try:
+                installer_path = download_release_installer(
+                    release,
+                    progress_callback=report_progress,
+                )
+                error = None
+            except (OSError, RuntimeError, ValueError) as exception:
+                installer_path = None
+                error = str(exception)
+            self._schedule_update_callback(
+                self._update_download_completed,
+                release,
+                installer_path,
+                error,
+            )
+
+        threading.Thread(target=worker, daemon=True).start()
+
+    def _show_update_download_progress(self, version, percent):
+        self.status_var.set(f"Downloading update {version}: {percent}%")
+
+    def _update_download_completed(self, release, installer_path, error):
+        self._update_download_in_progress = False
+        if error is not None:
+            self.status_var.set(f"Update download failed: {error}")
+            messagebox.showerror(APP_TITLE, error, parent=self.root)
+            return
+        try:
+            subprocess.Popen([str(installer_path)], close_fds=True)
+        except OSError as exception:
+            self.status_var.set(f"Could not launch the installer: {exception}")
+            messagebox.showerror(APP_TITLE, str(exception), parent=self.root)
+            return
+        self.status_var.set(
+            f"Starting installer for version {release.version}..."
+        )
+        self.root.destroy()
 
     def _start_ollama_server(self):
         def worker():
@@ -713,6 +1321,55 @@ class FloorballSketch:
         style.configure("TFrame", background="#20242b")
         style.configure("TLabel", background="#20242b", foreground="#e7eaf0")
         style.configure(
+            "TLabelframe",
+            background="#20242b",
+            bordercolor="#4a5360",
+        )
+        style.configure(
+            "TLabelframe.Label",
+            background="#20242b",
+            foreground="#e7eaf0",
+        )
+        style.configure(
+            "Queue.Treeview",
+            background="#252b34",
+            fieldbackground="#252b34",
+            foreground="#edf2f8",
+            bordercolor="#4a5360",
+            rowheight=27,
+            font=("Segoe UI", 9),
+        )
+        style.map(
+            "Queue.Treeview",
+            background=[("selected", "#3478bd")],
+            foreground=[("selected", "#ffffff")],
+        )
+        style.configure(
+            "Queue.Treeview.Heading",
+            background="#303640",
+            foreground="#f2f4f8",
+            bordercolor="#4a5360",
+            relief="flat",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.map(
+            "Queue.Treeview.Heading",
+            background=[("active", "#465365")],
+            foreground=[("active", "#ffffff")],
+        )
+        style.configure(
+            "Queue.RequirementReady.TLabel",
+            background="#20242b",
+            foreground="#73d99a",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
+            "Queue.RequirementPending.TLabel",
+            background="#20242b",
+            foreground="#f17b84",
+            font=("Segoe UI", 9, "bold"),
+        )
+        style.configure(
             "TButton",
             background="#343d4a",
             foreground="#edf2f8",
@@ -819,6 +1476,14 @@ class FloorballSketch:
         style.configure("TSpinbox", background="#303640", foreground="#f2f4f8",
                         fieldbackground="#303640", arrowcolor="#e7eaf0", bordercolor="#4a5360")
         style.configure("TSeparator", background="#454d58")
+        style.configure(
+            "TScrollbar",
+            background="#343d4a",
+            troughcolor="#20242b",
+            bordercolor="#20242b",
+            arrowcolor="#e7eaf0",
+            relief="flat",
+        )
         style.configure("Menubar.TFrame", background="#20242b")
         style.configure(
             "Menubar.TMenubutton",
@@ -948,12 +1613,6 @@ class FloorballSketch:
             textvariable=self.player_number_var,
             width=6,
         ).pack(side="left")
-        ttk.Label(toolbar, text="Path:").pack(side="left", padx=(8, 0))
-        ttk.Combobox(toolbar, textvariable=self.path_style, values=("Straight", "Smooth"),
-                     width=9, state="readonly").pack(side="left", padx=4)
-        ttk.Separator(toolbar, orient="vertical").pack(side="left", fill="y", padx=8)
-        ttk.Label(toolbar, text="Order:").pack(side="left", padx=(8, 0))
-        ttk.Spinbox(toolbar, from_=1, to=999, textvariable=self.order_var, width=5).pack(side="left", padx=4)
         ttk.Checkbutton(
             toolbar,
             text="Show movement numbers",
@@ -979,6 +1638,14 @@ class FloorballSketch:
             )
             button.pack(side="left", padx=3)
             self.mode_buttons[mode] = button
+        cone_line_button = ttk.Button(
+            queue_toolbar,
+            text="Cone line",
+            style="Tool.TButton",
+            command=self._show_cone_line_dialog,
+        )
+        cone_line_button.pack(side="left", padx=3)
+        self.mode_buttons["place_cone_line"] = cone_line_button
         ttk.Label(queue_toolbar, text="Goals:").pack(side="left", padx=(12, 3))
         goal_placement_combo = ttk.Combobox(
             queue_toolbar,
@@ -1037,7 +1704,18 @@ class FloorballSketch:
 
         guidance = ttk.Frame(self.root, padding=(12, 0, 12, 6))
         guidance.pack(fill="x")
-        ttk.Label(guidance, textvariable=self.status_var, anchor="w").pack(fill="x")
+        ttk.Label(guidance, textvariable=self.status_var, anchor="w").pack(
+            side="left",
+            fill="x",
+            expand=True,
+        )
+        self.render_log_button = ttk.Button(
+            guidance,
+            text="Render log",
+            style="Compact.Tool.TButton",
+            command=self._open_render_log_window,
+        )
+        self.render_log_button.pack(side="right", padx=(8, 0))
 
         self.main_pane = ttk.Panedwindow(self.root, orient="vertical")
         self.main_pane.pack(fill="both", expand=True)
@@ -1049,6 +1727,8 @@ class FloorballSketch:
             ("RUN", "Springa"),
             ("BACKRUN", "Springa baklänges"),
             ("PASS", "Passa"),
+            (BALL_TO_SPACE, "Move ball to space"),
+            ("STEAL", "Ta bollen"),
             ("DRIBBLE", "Dribbla"),
             ("SHOT", "Skjuta"),
             ("ROTATE", "Rotera"),
@@ -1063,6 +1743,23 @@ class FloorballSketch:
             )
             button.pack(fill="x", pady=3)
             self.action_buttons[action_type] = button
+        ttk.Label(action_panel, text="Ball to move").pack(
+            anchor="w",
+            pady=(5, 0),
+        )
+        self.move_ball_combo = ttk.Combobox(
+            action_panel,
+            textvariable=self.move_ball_var,
+            values=("",),
+            width=14,
+            state="disabled",
+        )
+        self.move_ball_combo.pack(fill="x", pady=(2, 0))
+        self.move_ball_combo.bind(
+            "<<ComboboxSelected>>",
+            lambda _event: self._update_action_guidance(),
+        )
+        self._update_ball_to_space_control()
         ttk.Button(
             action_panel,
             text="Redraw selected path",
@@ -1087,30 +1784,37 @@ class FloorballSketch:
             style="Compact.Tool.TButton",
             command=self._set_selected_player_number,
         ).pack(fill="x", pady=(0, 6))
-        ttk.Label(player_controls, text="Receiver (click to pass)").pack(anchor="w")
+        self.receiver_heading = ttk.Label(
+            player_controls,
+            text="Receiver (click to pass)",
+        )
+        self.receiver_heading.pack(anchor="w")
         self.receiver_buttons_canvas = tk.Canvas(
             player_controls, width=120, height=36, background="#20242b", highlightthickness=0
         )
         self.receiver_buttons_canvas.pack(fill="x", pady=(2, 0))
         self.receiver_buttons_canvas.bind("<Button-1>", self._receiver_button_clicked)
         self.receiver_buttons_canvas.bind("<Configure>", lambda _event: self._draw_receiver_buttons())
-        self.direct_pass_check = ttk.Checkbutton(
+        self.pass_to_area_button = ttk.Button(
             player_controls,
-            text="Direct pass\non receipt",
-            variable=self.direct_pass_var,
+            text="Pass to area",
+            style="Compact.Tool.TButton",
+            command=self._select_pass_to_area,
         )
-        self.direct_pass_check.pack(anchor="w", pady=(3, 0))
-        self.direct_pass_check.configure(
-            state="normal" if self.current_move_type.get() == "PASS" else "disabled"
+        self.pass_to_area_button.pack(fill="x", pady=(4, 0))
+        ttk.Label(player_controls, text="Ball transfer").pack(
+            anchor="w",
+            pady=(4, 0),
         )
-        self.flip_pass_check = ttk.Checkbutton(
+        self.steal_ball_combo = ttk.Combobox(
             player_controls,
-            text="Flip pass\n(over obstacle)",
-            variable=self.flip_pass_var,
-            command=self._flip_pass_setting_changed,
+            textvariable=self.steal_ball_var,
+            values=(STEAL_MOVEMENT_ONLY,),
+            width=10,
+            state="disabled",
         )
-        self.flip_pass_check.pack(anchor="w", pady=(3, 0))
-        self._update_flip_pass_control()
+        self.steal_ball_combo.pack(fill="x", pady=(2, 0))
+        self._update_steal_ball_control()
         ttk.Label(player_controls, text="Shot result").pack(anchor="w", pady=(6, 0))
         self.shot_outcome_combo = ttk.Combobox(
             player_controls,
@@ -1141,8 +1845,16 @@ class FloorballSketch:
         video_speed_spinbox.pack(fill="x", pady=(2, 5))
         video_speed_spinbox.bind("<FocusOut>", self._apply_video_playback_speed)
         video_speed_spinbox.bind("<Return>", self._apply_video_playback_speed)
-        self._add_audio_picker(video_panel, "Intro voice-over", self.voice_intro_var)
-        self._add_audio_picker(video_panel, "Voice-over after intro", self.voice_audio_var)
+        self._add_audio_picker(
+            video_panel,
+            "Swedish voice-over",
+            self.voice_audio_swedish_var,
+        )
+        self._add_audio_picker(
+            video_panel,
+            "English voice-over",
+            self.voice_audio_english_var,
+        )
         self._add_audio_picker(video_panel, "Music (after voice-over)", self.music_audio_var)
         ttk.Button(
             video_panel,
@@ -1150,6 +1862,30 @@ class FloorballSketch:
             style="Compact.Tool.TButton",
             command=self._show_elevenlabs_dialog,
         ).pack(fill="x", pady=(5, 0))
+        ttk.Label(video_panel, text="Swedish narration text").pack(
+            anchor="w",
+            pady=(6, 0),
+        )
+        self.voice_audio_text_widget = tk.Text(
+            video_panel,
+            width=18,
+            height=7,
+            wrap="word",
+            font=("Segoe UI", 8),
+            background="#303640",
+            foreground="#f2f4f8",
+            insertbackground="#f2f4f8",
+            selectbackground="#536b88",
+            selectforeground="#ffffff",
+            highlightbackground="#4a5360",
+            highlightcolor="#78a9f5",
+        )
+        self.voice_audio_text_widget.pack(fill="both", expand=True, pady=(2, 0))
+        self.voice_audio_text_widget.insert("1.0", self.voice_audio_text_source)
+        self.voice_audio_text_widget.bind(
+            "<FocusOut>",
+            self._sync_voice_audio_text_source,
+        )
 
         self.canvas = tk.Canvas(body, background="#20242b", highlightthickness=0)
         self.canvas.pack(side="left", fill="both", expand=True)
@@ -1329,9 +2065,15 @@ class FloorballSketch:
             style="Compact.Tool.TButton",
             command=self._add_video_text,
         ).pack(side="left", padx=3)
+        ttk.Button(
+            frame_scrubber,
+            text="Add player labels",
+            style="Compact.Tool.TButton",
+            command=self._add_player_labels,
+        ).pack(side="left", padx=3)
         self.sound_preview_button = ttk.Button(
             frame_scrubber,
-            text="Sound off",
+            text="Sound on",
             style="Compact.Tool.TButton",
             command=self._toggle_sound_preview,
             state="disabled",
@@ -1399,6 +2141,159 @@ class FloorballSketch:
         self.main_pane.add(timeline_panel, weight=1)
         self._draw_timeline()
 
+    def _open_render_log_window(self):
+        window = self._render_log_window
+        if window is not None and window.winfo_exists():
+            window.deiconify()
+            window.lift()
+            return
+
+        window = tk.Toplevel(self.root)
+        window.title("Render log")
+        window.transient(self.root)
+        window.geometry("560x280")
+        window.minsize(420, 180)
+        self.root.update_idletasks()
+        x = self.root.winfo_rootx() + self.root.winfo_width() - 580
+        y = self.root.winfo_rooty() + 72
+        x = max(0, min(x, self.root.winfo_screenwidth() - 560))
+        y = max(0, min(y, self.root.winfo_screenheight() - 280))
+        window.geometry(f"560x280+{x}+{y}")
+
+        content = ttk.Frame(window, padding=8)
+        content.pack(fill="both", expand=True)
+        log_text = tk.Text(
+            content,
+            wrap="none",
+            state="disabled",
+            background="#171b21",
+            foreground="#dce4ee",
+            insertbackground="#ffffff",
+            font=("Consolas", 9),
+            borderwidth=0,
+            padx=8,
+            pady=6,
+        )
+        vertical_scroll = ttk.Scrollbar(
+            content,
+            orient="vertical",
+            command=log_text.yview,
+        )
+        horizontal_scroll = ttk.Scrollbar(
+            content,
+            orient="horizontal",
+            command=log_text.xview,
+        )
+        log_text.configure(
+            yscrollcommand=vertical_scroll.set,
+            xscrollcommand=horizontal_scroll.set,
+        )
+        log_text.grid(row=0, column=0, sticky="nsew")
+        vertical_scroll.grid(row=0, column=1, sticky="ns")
+        horizontal_scroll.grid(row=1, column=0, sticky="ew")
+        content.grid_columnconfigure(0, weight=1)
+        content.grid_rowconfigure(0, weight=1)
+        self._render_log_window = window
+        self._render_log_text = log_text
+        if self._render_log_lines:
+            log_text.configure(state="normal")
+            log_text.insert("end", "\n".join(self._render_log_lines) + "\n")
+            log_text.configure(state="disabled")
+            log_text.see("end")
+
+        def close_window():
+            self._render_log_window = None
+            self._render_log_text = None
+            window.destroy()
+
+        window.protocol("WM_DELETE_WINDOW", close_window)
+
+    def _append_render_log_lines(self, lines):
+        lines = [line.rstrip("\r\n") for line in lines if line.strip()]
+        if not lines:
+            return
+        if not hasattr(self, "_render_log_lines"):
+            self._render_log_lines = []
+        self._render_log_lines.extend(lines)
+        removed = max(0, len(self._render_log_lines) - 1200)
+        if removed:
+            del self._render_log_lines[:removed]
+
+        log_text = getattr(self, "_render_log_text", None)
+        if log_text is None:
+            return
+        try:
+            if not log_text.winfo_exists():
+                return
+            log_text.configure(state="normal")
+            if removed:
+                log_text.delete("1.0", f"{removed + 1}.0")
+            log_text.insert("end", "\n".join(lines) + "\n")
+            log_text.see("end")
+            log_text.configure(state="disabled")
+        except tk.TclError:
+            self._render_log_text = None
+            self._render_log_window = None
+
+    def _append_render_log_message(self, message):
+        timestamp = datetime.now().strftime("%H:%M:%S")
+        self._append_render_log_lines([f"[{timestamp}] {message}"])
+
+    def _read_render_log_file(self):
+        path = getattr(self, "_render_log_path", None)
+        if path is None:
+            return
+        try:
+            with Path(path).open("rb") as log_file:
+                size = os.fstat(log_file.fileno()).st_size
+                if size < self._render_log_offset:
+                    self._render_log_offset = 0
+                log_file.seek(self._render_log_offset)
+                output = log_file.read()
+                self._render_log_offset += len(output)
+        except OSError as error:
+            if not isinstance(error, FileNotFoundError):
+                self._append_render_log_message(f"Could not read Blender log: {error}")
+            return
+        text = output.decode("utf-8", errors="replace")
+        self._append_render_log_lines(text.splitlines())
+
+    def _poll_render_log_file(self):
+        self._read_render_log_file()
+        if self._render_log_active:
+            self._render_log_after_id = self.root.after(
+                400,
+                self._poll_render_log_file,
+            )
+
+    def _start_render_log(self, path, description):
+        pending_callback = getattr(self, "_render_log_after_id", None)
+        if pending_callback is not None:
+            try:
+                self.root.after_cancel(pending_callback)
+            except tk.TclError:
+                pass
+        self._render_log_after_id = None
+        self._render_log_path = Path(path)
+        self._render_log_offset = 0
+        self._render_log_active = True
+        self._append_render_log_message(description)
+        if getattr(self, "render_log_button", None) is not None:
+            self._open_render_log_window()
+            self._poll_render_log_file()
+
+    def _stop_render_log(self, message):
+        self._read_render_log_file()
+        self._render_log_active = False
+        pending_callback = getattr(self, "_render_log_after_id", None)
+        if pending_callback is not None:
+            try:
+                self.root.after_cancel(pending_callback)
+            except tk.TclError:
+                pass
+        self._render_log_after_id = None
+        self._append_render_log_message(message)
+
     def _build_menu(self):
         menu_bar = ttk.Frame(self.root, style="Menubar.TFrame")
         menu_bar.pack(fill="x")
@@ -1412,20 +2307,31 @@ class FloorballSketch:
 
         file_menu = tk.Menu(self.root, **menu_options)
         file_menu.add_command(label="New exercise", command=self._reset_exercise)
-        file_menu.add_command(label="Save exercise", command=self._save_exercise)
-        self.example_exercises_menu = tk.Menu(self.root, **menu_options)
-        self.example_exercises_menu.configure(postcommand=self._populate_example_exercises_menu)
-        self.delete_exercises_menu = tk.Menu(self.root, **menu_options)
-        self.delete_exercises_menu.configure(
-            postcommand=self._populate_delete_exercises_menu
+        file_menu.add_command(
+            label="Save exercise",
+            command=self._save_exercise,
+        )
+        self.firestore_exercises_menu = tk.Menu(self.root, **menu_options)
+        self.firestore_exercises_menu.configure(
+            postcommand=lambda: self._populate_firestore_exercises_menu(
+                self.firestore_exercises_menu,
+                deleting=False,
+            )
+        )
+        self.delete_firestore_exercises_menu = tk.Menu(self.root, **menu_options)
+        self.delete_firestore_exercises_menu.configure(
+            postcommand=lambda: self._populate_firestore_exercises_menu(
+                self.delete_firestore_exercises_menu,
+                deleting=True,
+            )
         )
         file_menu.add_cascade(
-            label="Load exercise",
-            menu=self.example_exercises_menu,
+            label="Load saved exercise from Firestore",
+            menu=self.firestore_exercises_menu,
         )
         file_menu.add_cascade(
-            label="Delete exercise",
-            menu=self.delete_exercises_menu,
+            label="Delete saved exercise from Firestore",
+            menu=self.delete_firestore_exercises_menu,
         )
         file_menu.add_command(label="Browse for JSON...", command=self._load_exercise)
         file_menu.add_command(label="Export exercise JSON...", command=self._export)
@@ -1441,7 +2347,23 @@ class FloorballSketch:
             label="Create full exercise from prompt...",
             command=self._show_ai_full_exercise_dialog,
         )
-        exercise_menu.add_command(label="Open in Blender", command=self._launch_blender)
+
+        self.custom_menu = tk.Menu(self.root, **menu_options)
+        self.custom_menu.add_command(
+            label="Open in Blender",
+            command=self._launch_blender,
+        )
+        self.custom_menu.add_separator()
+        self.custom_menu.add_command(
+            label="Render saved Blender file...",
+            command=self._finish_custom_blender_render,
+        )
+
+        help_menu = tk.Menu(self.root, **menu_options)
+        help_menu.add_command(
+            label="Check for updates",
+            command=lambda: self._check_for_updates(manual=True),
+        )
 
         self.render_menu = tk.Menu(self.root, **menu_options)
         self.render_menu.add_command(
@@ -1466,13 +2388,32 @@ class FloorballSketch:
             command=lambda: self._launch_blender(render_mode="video", fast_preview=True),
         )
         self.render_menu.add_command(
+            label="Create overview GIF",
+            command=self._show_gif_area_dialog,
+        )
+        self.render_menu.add_command(
             label="Queue saved exercise videos...",
             command=self._show_video_queue_dialog,
+        )
+        self.render_menu.add_separator()
+        self.render_menu.add_command(
+            label="Open Swedish exercise video",
+            command=lambda: self._open_exercise_video("swedish"),
+        )
+        self.render_menu.add_command(
+            label="Open English exercise video",
+            command=lambda: self._open_exercise_video("english"),
+        )
+        self.render_menu.add_command(
+            label="Upload latest video pair to Firebase",
+            command=self._upload_latest_exercise_videos,
         )
         for label, menu in (
             ("File", file_menu),
             ("Exercise", exercise_menu),
+            ("Custom", self.custom_menu),
             ("Render", self.render_menu),
+            ("Help", help_menu),
         ):
             ttk.Menubutton(
                 menu_bar,
@@ -1480,34 +2421,6 @@ class FloorballSketch:
                 menu=menu,
                 style="Menubar.TMenubutton",
             ).pack(side="left")
-
-    def _populate_example_exercises_menu(self):
-        menu = self.example_exercises_menu
-        menu.delete(0, "end")
-        exercise_paths = self._example_exercise_paths()
-        if exercise_paths:
-            for path in exercise_paths:
-                menu.add_command(
-                    label=path.stem,
-                    command=lambda selected_path=path: self._load_exercise(selected_path),
-                )
-        else:
-            menu.add_command(label="No example exercises found", state="disabled")
-
-    def _populate_delete_exercises_menu(self):
-        menu = self.delete_exercises_menu
-        menu.delete(0, "end")
-        exercise_paths = self._example_exercise_paths()
-        if exercise_paths:
-            for path in exercise_paths:
-                menu.add_command(
-                    label=path.stem,
-                    command=lambda selected_path=path: self._delete_exercise(
-                        selected_path
-                    ),
-                )
-        else:
-            menu.add_command(label="No exercises to delete", state="disabled")
 
     @staticmethod
     def _example_exercise_paths():
@@ -1531,52 +2444,282 @@ class FloorballSketch:
         dialog = tk.Toplevel(self.root)
         dialog.title("Queue exercise videos")
         dialog.transient(self.root)
-        dialog.geometry("440x480")
-        dialog.minsize(360, 320)
+        dialog.geometry("930x590")
+        dialog.minsize(760, 460)
 
         content = ttk.Frame(dialog, padding=12)
         content.pack(fill="both", expand=True)
         ttk.Label(
             content,
-            text="Select the saved exercises to render, in the order shown.",
+            text="Select saved exercises to render, in the order shown.",
         ).pack(anchor="w", pady=(0, 8))
 
-        list_frame = ttk.Frame(content)
-        list_frame.pack(fill="both", expand=True)
-        scrollbar = ttk.Scrollbar(list_frame, orient="vertical")
-        exercise_list = tk.Listbox(
-            list_frame,
-            selectmode=tk.EXTENDED,
-            exportselection=False,
-            yscrollcommand=scrollbar.set,
+        table_frame = ttk.Frame(content)
+        table_frame.pack(fill="both", expand=True)
+        columns = ("exercise", "swedish", "english", "gif_area", "completed")
+        exercise_table = ttk.Treeview(
+            table_frame,
+            columns=columns,
+            show="headings",
+            selectmode="extended",
+            style="Queue.Treeview",
         )
-        scrollbar.configure(command=exercise_list.yview)
-        exercise_list.pack(side="left", fill="both", expand=True)
+        for column, heading, width in (
+            ("exercise", "Saved exercise", 260),
+            ("swedish", "Swedish voice-over", 150),
+            ("english", "English voice-over", 150),
+            ("gif_area", "GIF area", 120),
+            ("completed", "Exercise complete", 130),
+        ):
+            exercise_table.heading(column, text=heading)
+            exercise_table.column(
+                column,
+                width=width,
+                minwidth=80,
+                anchor="w" if column == "exercise" else "center",
+            )
+        scrollbar = ttk.Scrollbar(
+            table_frame,
+            orient="vertical",
+            command=exercise_table.yview,
+        )
+        exercise_table.configure(yscrollcommand=scrollbar.set)
+        exercise_table.pack(side="left", fill="both", expand=True)
         scrollbar.pack(side="right", fill="y")
-        for path in exercise_paths:
-            exercise_list.insert("end", path.stem)
+
+        voice_status = {}
+        completion_status = {}
+        gif_areas_by_index = {}
+        for index, path in enumerate(exercise_paths):
+            voice_status[index] = self._saved_video_voice_status(path)
+            completion_status[index] = self._saved_exercise_completion_status(path)
+            saved_gif_area = self._saved_exercise_gif_area(path)
+            if saved_gif_area:
+                gif_areas_by_index[index] = saved_gif_area
+            exercise_table.insert(
+                "",
+                "end",
+                iid=str(index),
+                values=(
+                    path.stem,
+                    "",
+                    "",
+                    "",
+                    "",
+                ),
+            )
 
         selection_controls = ttk.Frame(content)
         selection_controls.pack(fill="x", pady=(6, 8))
         ttk.Button(
             selection_controls,
             text="Select all",
-            command=lambda: exercise_list.selection_set(0, "end"),
+            command=lambda: exercise_table.selection_set(
+                *exercise_table.get_children()
+            ),
         ).pack(side="left")
         ttk.Button(
             selection_controls,
             text="Clear selection",
-            command=lambda: exercise_list.selection_clear(0, "end"),
+            command=lambda: exercise_table.selection_remove(
+                *exercise_table.selection()
+            ),
         ).pack(side="left", padx=(6, 0))
 
+        def set_selected_completion(completed):
+            selected_indices = tuple(
+                int(item_id) for item_id in exercise_table.selection()
+            )
+            for index in selected_indices:
+                try:
+                    self._set_saved_exercise_completion(
+                        exercise_paths[index],
+                        completed,
+                    )
+                except (OSError, UnicodeError, json.JSONDecodeError, TypeError, ValueError) as error:
+                    messagebox.showerror(
+                        APP_TITLE,
+                        f"Could not update completion status for "
+                        f"{exercise_paths[index].name}:\n{error}",
+                        parent=dialog,
+                    )
+                    return
+                completion_status[index] = completed
+            update_status_icons()
+
+        gif_area_status = tk.StringVar(value="No GIF area selected")
+        status_widgets = {}
+
+        def status_is_ready(index, column):
+            if column in ("swedish", "english"):
+                return voice_status[index][column]
+            if column == "gif_area":
+                return index in gif_areas_by_index
+            return completion_status[index]
+
+        def select_icon_row(event, item_id):
+            if event.state & 0x0004:
+                if item_id in exercise_table.selection():
+                    exercise_table.selection_remove(item_id)
+                else:
+                    exercise_table.selection_add(item_id)
+            elif event.state & 0x0001:
+                exercise_table.selection_add(item_id)
+            else:
+                exercise_table.selection_set(item_id)
+            exercise_table.focus(item_id)
+            return "break"
+
+        def update_status_icons():
+            selected_items = set(exercise_table.selection())
+            for (item_id, column), icon in status_widgets.items():
+                cell = exercise_table.bbox(item_id, column)
+                if not cell:
+                    icon.place_forget()
+                    continue
+                x, y, width, height = cell
+                ready = status_is_ready(int(item_id), column)
+                icon.configure(
+                    text="✓" if ready else "✕",
+                    foreground="#73d99a" if ready else "#f17b84",
+                    background=(
+                        "#3478bd" if item_id in selected_items else "#252b34"
+                    ),
+                )
+                icon.place(
+                    x=x + max(0, (width - 24) // 2),
+                    y=y,
+                    width=24,
+                    height=height,
+                )
+
+        for index in range(len(exercise_paths)):
+            item_id = str(index)
+            for column in ("swedish", "english", "gif_area", "completed"):
+                icon = tk.Label(
+                    exercise_table,
+                    text="",
+                    font=("Segoe UI Symbol", 13, "bold"),
+                    borderwidth=0,
+                    padx=0,
+                    pady=0,
+                    takefocus=False,
+                )
+                icon.bind(
+                    "<Button-1>",
+                    lambda event, iid=item_id: select_icon_row(event, iid),
+                )
+                status_widgets[(item_id, column)] = icon
+
+        def on_tree_scroll(first, last):
+            scrollbar.set(first, last)
+            dialog.after_idle(update_status_icons)
+
+        exercise_table.configure(yscrollcommand=on_tree_scroll)
+        exercise_table.bind(
+            "<Configure>",
+            lambda _event: dialog.after_idle(update_status_icons),
+            add="+",
+        )
+        exercise_table.bind(
+            "<<TreeviewSelect>>",
+            lambda _event: dialog.after_idle(update_status_icons),
+            add="+",
+        )
+        dialog.after_idle(update_status_icons)
+
+        def open_gif_area_dialog():
+            selected_items = exercise_table.selection()
+            if not selected_items:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Select a saved exercise to preview its GIF area.",
+                    parent=dialog,
+                )
+                return
+            focused_item = exercise_table.focus()
+            selected_item = (
+                focused_item
+                if focused_item in selected_items
+                else selected_items[0]
+            )
+            selected_index = int(selected_item)
+            self._show_gif_area_dialog(
+                on_select=select_gif_area,
+                preview_exercise_path=exercise_paths[selected_index],
+                initial_selected_quadrants=gif_areas_by_index.get(
+                    selected_index
+                ),
+            )
+
+        def update_gif_area_status(selected_indices):
+            if not selected_indices:
+                gif_area_status.set("No exercise selected")
+                return
+            configured_count = sum(
+                index in gif_areas_by_index for index in selected_indices
+            )
+            if len(selected_indices) == 1:
+                index = selected_indices[0]
+                message = (
+                    "GIF area set for"
+                    if index in gif_areas_by_index
+                    else "No GIF area for"
+                )
+                gif_area_status.set(f"{message} {exercise_paths[index].stem}")
+            else:
+                gif_area_status.set(
+                    f"GIF area set for {configured_count}/{len(selected_indices)} selected"
+                )
+
+        selected_area_button = ttk.Button(
+            selection_controls,
+            text="Select GIF area",
+            command=open_gif_area_dialog,
+        )
+        selected_area_button.pack(side="right")
+        ttk.Label(selection_controls, textvariable=gif_area_status).pack(
+            side="right",
+            padx=(0, 8),
+        )
+
+        requirements = ttk.LabelFrame(
+            content,
+            text="Required before rendering",
+            padding=8,
+        )
+        requirements.pack(fill="x", pady=(0, 6))
+        requirement_vars = {
+            "swedish": tk.BooleanVar(value=False),
+            "english": tk.BooleanVar(value=False),
+            "gif_area": tk.BooleanVar(value=False),
+        }
+        requirement_labels = {}
+        requirement_text = {
+            "swedish": "Swedish voice-over",
+            "english": "English voice-over",
+            "gif_area": "GIF area selected",
+        }
+        for column, label in requirement_text.items():
+            requirement_labels[column] = ttk.Label(
+                requirements,
+                text=f"✕ {label}",
+                style="Queue.RequirementPending.TLabel",
+            )
+            requirement_labels[column].pack(side="left", padx=(0, 16))
+
         def start_queue():
-            selected_indices = exercise_list.curselection()
+            selected_indices = tuple(
+                int(item_id) for item_id in exercise_table.selection()
+            )
             if not selected_indices:
                 messagebox.showwarning(
                     APP_TITLE,
                     "Select at least one exercise to render.",
                     parent=dialog,
                 )
+                return
+            if not all(requirement_vars[key].get() for key in requirement_vars):
                 return
             try:
                 queue = [
@@ -1590,6 +2733,9 @@ class FloorballSketch:
                     parent=dialog,
                 )
                 return
+            for index, item in zip(selected_indices, queue):
+                item["gif_selected_quadrants"] = gif_areas_by_index[index]
+
             try:
                 import moviepy
             except ImportError:
@@ -1614,17 +2760,212 @@ class FloorballSketch:
             dialog.destroy()
             self._start_video_render_queue(queue, blender_executable)
 
+        def refresh_requirements(_event=None):
+            selected_indices = tuple(
+                int(item_id) for item_id in exercise_table.selection()
+            )
+            has_selection = bool(selected_indices)
+            mark_complete_button.configure(
+                state="normal" if has_selection else "disabled"
+            )
+            mark_incomplete_button.configure(
+                state="normal" if has_selection else "disabled"
+            )
+            requirement_vars["swedish"].set(
+                has_selection
+                and all(voice_status[index]["swedish"] for index in selected_indices)
+            )
+            requirement_vars["english"].set(
+                has_selection
+                and all(voice_status[index]["english"] for index in selected_indices)
+            )
+            requirement_vars["gif_area"].set(
+                has_selection
+                and all(index in gif_areas_by_index for index in selected_indices)
+            )
+            update_gif_area_status(selected_indices)
+            for key, label in requirement_text.items():
+                complete = requirement_vars[key].get()
+                requirement_labels[key].configure(
+                    text=f"{'✓' if complete else '✕'} {label}",
+                    style=(
+                        "Queue.RequirementReady.TLabel"
+                        if complete
+                        else "Queue.RequirementPending.TLabel"
+                    ),
+                )
+            ready = all(variable.get() for variable in requirement_vars.values())
+            render_button.configure(state="normal" if ready else "disabled")
+
+        def select_gif_area(selected_quadrants):
+            selected_indices = tuple(
+                int(item_id) for item_id in exercise_table.selection()
+            )
+            for index in selected_indices:
+                try:
+                    self._set_saved_exercise_gif_area(
+                        exercise_paths[index],
+                        selected_quadrants,
+                    )
+                except (
+                    OSError,
+                    UnicodeError,
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                ) as error:
+                    messagebox.showerror(
+                        APP_TITLE,
+                        f"Could not save GIF area for "
+                        f"{exercise_paths[index].name}:\n{error}",
+                        parent=dialog,
+                    )
+                    update_status_icons()
+                    refresh_requirements()
+                    return
+                gif_areas_by_index[index] = tuple(selected_quadrants)
+            update_status_icons()
+            refresh_requirements()
+
+        mark_complete_button = ttk.Button(
+            selection_controls,
+            text="Mark complete",
+            command=lambda: set_selected_completion(True),
+            state="disabled",
+        )
+        mark_complete_button.pack(side="left", padx=(6, 0))
+        mark_incomplete_button = ttk.Button(
+            selection_controls,
+            text="Mark incomplete",
+            command=lambda: set_selected_completion(False),
+            state="disabled",
+        )
+        mark_incomplete_button.pack(side="left", padx=(6, 0))
+
+        exercise_table.bind("<<TreeviewSelect>>", refresh_requirements)
+
         buttons = ttk.Frame(content)
         buttons.pack(fill="x", pady=(8, 0))
         ttk.Button(buttons, text="Cancel", command=dialog.destroy).pack(side="right")
-        ttk.Button(
+        render_button = ttk.Button(
             buttons,
             text="Render selected",
             style="Primary.TButton",
             command=start_queue,
-        ).pack(side="right", padx=(0, 6))
+        )
+        render_button.pack(side="right", padx=(0, 6))
+        render_button.configure(state="disabled")
         dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
         dialog.grab_set()
+
+    def _saved_video_voice_status(self, path):
+        try:
+            with Path(path).open("r", encoding="utf-8") as exercise_file:
+                exercise = json.load(exercise_file)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return {"swedish": False, "english": False}
+        if not isinstance(exercise, dict):
+            return {"swedish": False, "english": False}
+
+        legacy_voice_audio = exercise.get("voice_audio", "")
+        status = {}
+        for language, key, variable_name in (
+            ("swedish", "voice_audio_swedish", "voice_audio_swedish_var"),
+            ("english", "voice_audio_english", "voice_audio_english_var"),
+        ):
+            fallback = legacy_voice_audio or getattr(
+                getattr(self, variable_name, None),
+                "get",
+                lambda: "",
+            )().strip()
+            audio_path = exercise.get(key, fallback)
+            if isinstance(audio_path, str) and audio_path.strip():
+                resolved_path = _resolve_audio_path(audio_path.strip())
+                status[language] = bool(
+                    resolved_path and Path(resolved_path).is_file()
+                )
+            else:
+                status[language] = False
+        return status
+
+    def _saved_exercise_completion_status(self, path):
+        try:
+            with Path(path).open("r", encoding="utf-8") as exercise_file:
+                exercise = json.load(exercise_file)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return False
+        return (
+            isinstance(exercise, dict)
+            and exercise.get("exercise_completed") is True
+        )
+
+    def _saved_exercise_gif_area(self, path):
+        try:
+            with Path(path).open("r", encoding="utf-8") as exercise_file:
+                exercise = json.load(exercise_file)
+        except (OSError, UnicodeError, json.JSONDecodeError):
+            return None
+        if not isinstance(exercise, dict):
+            return None
+        selected_quadrants = exercise.get("gif_selected_quadrants")
+        if selected_quadrants is None:
+            return None
+        try:
+            _gif_court_crop_bounds(selected_quadrants)
+        except (TypeError, ValueError):
+            return None
+        selected_set = set(selected_quadrants)
+        return tuple(
+            quadrant
+            for quadrant in GIF_COURT_QUADRANTS
+            if quadrant in selected_set
+        )
+
+    def _update_saved_exercise_metadata(self, path, metadata):
+        path = Path(path)
+        if path.resolve().parent != EXERCISE_JSON_DIR.resolve():
+            raise ValueError(f"'{path.name}' is not in the saved exercises folder.")
+        with path.open("r", encoding="utf-8") as exercise_file:
+            exercise = json.load(exercise_file)
+        if (
+            not isinstance(exercise, dict)
+            or exercise.get("format") != "floorball-exercise"
+        ):
+            raise ValueError(f"'{path.name}' is not a valid saved exercise.")
+
+        exercise.update(metadata)
+        temporary_path = path.with_name(path.name + ".tmp")
+        try:
+            with temporary_path.open("w", encoding="utf-8") as exercise_file:
+                json.dump(exercise, exercise_file, ensure_ascii=False, indent=2)
+            os.replace(temporary_path, path)
+        finally:
+            temporary_path.unlink(missing_ok=True)
+
+    def _set_saved_exercise_completion(self, path, completed):
+        path = Path(path)
+        completed = bool(completed)
+        self._update_saved_exercise_metadata(
+            path,
+            {"exercise_completed": completed},
+        )
+
+        loaded_path = getattr(self, "_loaded_exercise_json_path", None)
+        if loaded_path and Path(loaded_path).resolve() == path.resolve():
+            self.exercise_completed = completed
+
+    def _set_saved_exercise_gif_area(self, path, selected_quadrants):
+        _gif_court_crop_bounds(selected_quadrants)
+        selected_set = set(selected_quadrants)
+        normalized_quadrants = [
+            quadrant
+            for quadrant in GIF_COURT_QUADRANTS
+            if quadrant in selected_set
+        ]
+        self._update_saved_exercise_metadata(
+            path,
+            {"gif_selected_quadrants": normalized_quadrants},
+        )
 
     def _prepare_video_queue_item(self, path):
         path = Path(path)
@@ -1640,22 +2981,39 @@ class FloorballSketch:
             or not isinstance(exercise.get("movements"), list)
         ):
             raise ValueError(f"'{path.name}' is not a valid saved exercise.")
+        if not isinstance(exercise.get("firestore_exercise_id", ""), str):
+            raise ValueError(f"'{path.name}' has invalid Firestore exercise ID metadata.")
         if not exercise["players"] and not exercise.get("queues"):
             raise ValueError(f"'{path.name}' does not contain any players or queues.")
 
         name = exercise.get("exercise_name", path.stem)
         if not isinstance(name, str) or not name.strip():
             name = path.stem
+        swedish_name = exercise.get("exercise_name_swedish", "")
+        if not isinstance(swedish_name, str):
+            raise ValueError(f"'{path.name}' has invalid Swedish exercise name metadata.")
         audio_paths = {}
-        for key, variable, label in (
-            ("voice_intro", self.voice_intro_var, "Intro voice-over"),
-            ("voice_audio", self.voice_audio_var, "Voice-over"),
-            ("music_audio", self.music_audio_var, "Music"),
+        legacy_voice_audio = exercise.get("voice_audio", "")
+        for key, variable, label, fallback in (
+            ("voice_intro", self.voice_intro_var, "Intro voice-over", ""),
+            (
+                "voice_audio_swedish",
+                self.voice_audio_swedish_var,
+                "Swedish voice-over",
+                legacy_voice_audio,
+            ),
+            (
+                "voice_audio_english",
+                self.voice_audio_english_var,
+                "English voice-over",
+                legacy_voice_audio,
+            ),
+            ("music_audio", self.music_audio_var, "Music", ""),
         ):
-            audio_path = exercise.get(key, variable.get().strip())
+            audio_path = exercise.get(key, fallback or variable.get().strip())
             if not isinstance(audio_path, str):
                 raise ValueError(f"'{path.name}' has invalid {label} metadata.")
-            audio_path = audio_path.strip()
+            audio_path = _resolve_audio_path(audio_path.strip())
             if audio_path and not Path(audio_path).is_file():
                 raise FileNotFoundError(
                     f"'{path.name}' refers to a missing {label} file:\n{audio_path}"
@@ -1681,11 +3039,26 @@ class FloorballSketch:
         pause_intervals = exercise.get("pause_intervals", [])
         if not isinstance(pause_intervals, list):
             raise ValueError(f"'{path.name}' has invalid pause timing.")
+        gif_area = exercise.get("gif_selected_quadrants")
+        if gif_area is not None:
+            try:
+                _gif_court_crop_bounds(gif_area)
+            except (TypeError, ValueError) as error:
+                raise ValueError(f"'{path.name}' has an invalid GIF area.") from error
+            gif_area_set = set(gif_area)
+            gif_area = [
+                quadrant
+                for quadrant in GIF_COURT_QUADRANTS
+                if quadrant in gif_area_set
+            ]
         return {
             "path": path,
             "name": name.strip(),
+            "name_swedish": swedish_name.strip() or name.strip(),
+            "firestore_exercise_id": exercise.get("firestore_exercise_id", ""),
             "video_speed_percent": float(speed) * 100,
             "pause_intervals": deepcopy(pause_intervals),
+            "gif_selected_quadrants": gif_area,
             **audio_paths,
         }
 
@@ -1717,17 +3090,116 @@ class FloorballSketch:
         for label in (
             "Create exercise video",
             "Create quick preview",
+            "Create overview GIF",
             "Queue saved exercise videos...",
         ):
             self.render_menu.entryconfigure(label, state="normal")
+        self.custom_menu.entryconfigure(
+            "Render saved Blender file...",
+            state="normal",
+        )
+        self._update_firebase_upload_menu_state()
 
-    def _video_queue_item_succeeded(self, output_path, still_image_path=None):
+    def _record_rendered_video_pair(
+        self,
+        output_paths,
+        exercise_json_path,
+        exercise_snapshot_path=None,
+        firestore_exercise_id="",
+    ):
+        exercise_data = None
+        try:
+            if not Path(exercise_json_path).is_file() and exercise_snapshot_path:
+                with Path(exercise_snapshot_path).open(
+                    "r", encoding="utf-8"
+                ) as exercise_file:
+                    exercise_data = json.load(exercise_file)
+            _write_rendered_video_paths(
+                exercise_json_path,
+                output_paths,
+                exercise_data=exercise_data,
+            )
+        except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as error:
+            messagebox.showerror(
+                APP_TITLE,
+                "The videos were created, but their paths could not be saved "
+                f"to the exercise JSON:\n{error}",
+            )
+        self.exercise_video_paths = {
+            "swedish": str(Path(output_paths[0]).resolve()),
+            "english": str(Path(output_paths[1]).resolve()),
+        }
+        self._latest_render_firestore_id = str(firestore_exercise_id or "").strip()
+        self._update_firebase_upload_menu_state()
+
+    def _update_firebase_upload_menu_state(self):
+        menu = getattr(self, "render_menu", None)
+        if menu is None:
+            return
+        video_paths = getattr(self, "exercise_video_paths", {})
+        pair_ready = all(
+            video_paths.get(language)
+            and Path(video_paths[language]).is_file()
+            for language in ("swedish", "english")
+        )
+        upload_ready = (
+            pair_ready
+            and bool(getattr(self, "_latest_render_firestore_id", "").strip())
+            and not getattr(self, "_firebase_uploading", False)
+        )
+        menu.entryconfigure(
+            "Upload latest video pair to Firebase",
+            state="normal" if upload_ready else "disabled",
+        )
+
+    def _video_queue_item_succeeded(
+        self,
+        output_paths,
+        still_image_path=None,
+        queue_item=None,
+    ):
+        if queue_item is not None:
+            self._record_rendered_video_pair(
+                output_paths,
+                queue_item["path"],
+                firestore_exercise_id=queue_item.get("firestore_exercise_id", ""),
+            )
+        output_summary = ", ".join(str(path) for path in output_paths)
+        if queue_item is not None:
+            self._rendering_video = False
+            self.status_var.set(
+                f"Creating overview GIF for {queue_item['name']} "
+                f"({self._video_render_queue_index + 1}/"
+                f"{len(self._video_render_queue)})"
+            )
+            self._launch_blender(
+                render_mode="gif",
+                queue_item=queue_item,
+                gif_selected_quadrants=queue_item["gif_selected_quadrants"],
+            )
+            if not self._rendering_video:
+                self._clear_video_render_queue()
+                self.status_var.set(
+                    "The video queue stopped before the GIF could be created."
+                )
+            return
+
+        self._advance_video_render_queue(output_summary, still_image_path)
+
+    def _video_queue_gif_succeeded(self, output_path, queue_item):
+        queue_item["gif_path"] = str(output_path)
+        self._advance_video_render_queue(
+            f"{queue_item['name']} (GIF: {output_path})"
+        )
+
+    def _advance_video_render_queue(self, output_summary, still_image_path=None):
         self._video_render_queue_index += 1
         if self._video_render_queue_index >= len(self._video_render_queue):
             completed_count = len(self._video_render_queue)
             self._clear_video_render_queue()
             self.status_var.set(
-                f"Created {completed_count} exercise video(s). Last video: {output_path}"
+                f"Created {completed_count} exercise video set(s) and GIF(s). "
+                f"Last set: {output_summary}"
                 + (
                     f"; overview image: {still_image_path}"
                     if still_image_path is not None
@@ -1737,7 +3209,7 @@ class FloorballSketch:
             return
         self.status_var.set(
             f"Completed {self._video_render_queue_index}/"
-            f"{len(self._video_render_queue)} videos. Starting the next exercise."
+            f"{len(self._video_render_queue)} video sets. Starting the next exercise."
         )
         self.root.after(100, self._render_next_video_queue_item)
 
@@ -1772,6 +3244,7 @@ class FloorballSketch:
                 (
                     move for move in self.moves
                     if move["player"] == player["id"]
+                    and move["type"] != BALL_TO_SPACE
                 ),
                 key=lambda move: (int(move["order"]), int(move["start_frame"])),
             )
@@ -1790,12 +3263,12 @@ class FloorballSketch:
                 "player_orders": {
                     int(move["order"]): tk.BooleanVar(value=True)
                     for move in self.moves
-                    if move["type"] not in ("PASS", "SHOT")
+                    if move["type"] not in ("PASS", "SHOT", BALL_TO_SPACE)
                 },
                 "ball_orders": {
                     int(move["order"]): tk.BooleanVar(value=True)
                     for move in self.moves
-                    if move["type"] in ("PASS", "DRIBBLE", "SHOT")
+                    if move["type"] in BALL_MOVE_TYPES
                 },
                 "court_region": "full",
                 "court_quadrant": "bottom_left",
@@ -2046,10 +3519,12 @@ class FloorballSketch:
                     paths = []
                     if move_type not in ("PASS", "SHOT"):
                         paths.append(("player_orders", order, move["points"]))
-                    if move_type in ("PASS", "DRIBBLE", "SHOT"):
+                    if move_type in BALL_MOVE_TYPES:
                         path_points = move["points"]
                         if move_type == "SHOT" and len(path_points) >= 2:
                             path_points = [path_points[0], path_points[-1]]
+                        elif move_type == "STEAL":
+                            path_points = self._steal_ball_preview_points(move)
                         paths.append(("ball_orders", order, path_points))
                     for state_key, move_order, path in paths:
                         if len(path) < 2:
@@ -2168,9 +3643,28 @@ class FloorballSketch:
             filetypes=(("Audio files", "*.wav *.mp3 *.m4a *.aac *.ogg *.flac"), ("All files", "*.*")),
         )
         if path:
-            variable.set(path)
+            variable.set(_portable_audio_path(path))
+
+    def _sync_voice_audio_text_source(self, _event=None):
+        widget = getattr(self, "voice_audio_text_widget", None)
+        if widget is not None:
+            self.voice_audio_text_source = widget.get("1.0", "end-1c").strip()
+
+    def _set_voice_audio_text_source(self, text):
+        self.voice_audio_text_source = text
+        widget = getattr(self, "voice_audio_text_widget", None)
+        if widget is not None:
+            widget.delete("1.0", "end")
+            widget.insert("1.0", text)
 
     def _show_elevenlabs_dialog(self):
+        self._sync_voice_audio_text_source()
+        try:
+            configured_api_key = get_api_key()
+        except RuntimeError as error:
+            messagebox.showerror(APP_TITLE, str(error), parent=self.root)
+            configured_api_key = ""
+
         dialog = tk.Toplevel(self.root)
         dialog.title("Generate voice with ElevenLabs")
         dialog.transient(self.root)
@@ -2178,10 +3672,27 @@ class FloorballSketch:
 
         content = ttk.Frame(dialog, padding=12)
         content.pack(fill="both", expand=True)
-        ttk.Label(content, text="API key (not saved)").pack(anchor="w")
-        api_key_var = tk.StringVar(value=os.environ.get("ELEVENLABS_API_KEY", ""))
+        ttk.Label(
+            content,
+            text="API key (from environment or .env; not saved by the app)",
+        ).pack(anchor="w")
+        api_key_var = tk.StringVar(value=configured_api_key)
         api_key_entry = ttk.Entry(content, textvariable=api_key_var, show="*")
         api_key_entry.pack(fill="x", pady=(2, 8))
+
+        saved_english_text = self.voice_audio_text_english
+        saved_english_name = _english_exercise_name_from_text(saved_english_text)
+        english_title_var = tk.StringVar(
+            value=saved_english_name or self.exercise_name_var.get().strip()
+        )
+        ttk.Label(content, text="Firestore exercise ID (optional)").pack(anchor="w")
+        firestore_id_var = tk.StringVar(
+            value=self.firestore_exercise_id_var.get().strip()
+        )
+        ttk.Entry(content, textvariable=firestore_id_var).pack(
+            fill="x",
+            pady=(2, 8),
+        )
 
         ttk.Label(content, text="Voice (choose one or enter a voice ID)").pack(anchor="w")
         voice_row = ttk.Frame(content)
@@ -2197,19 +3708,24 @@ class FloorballSketch:
         load_voices_button = ttk.Button(voice_row, text="Load voices")
         load_voices_button.pack(side="right", padx=(5, 0))
 
-        target_var = tk.StringVar(value="Voice-over after intro")
-        ttk.Label(content, text="Use as").pack(anchor="w")
-        target_combo = ttk.Combobox(
-            content,
-            textvariable=target_var,
-            values=("Intro voice-over", "Voice-over after intro"),
-            state="readonly",
+        ttk.Label(content, text="Exercise name in Swedish (spoken first)").pack(
+            anchor="w"
         )
-        target_combo.pack(fill="x", pady=(2, 8))
+        swedish_name_var = tk.StringVar(
+            value=self.exercise_name_swedish_var.get().strip()
+        )
+        swedish_name_entry = ttk.Entry(content, textvariable=swedish_name_var)
+        swedish_name_entry.pack(
+            fill="x",
+            pady=(2, 5),
+        )
 
         source_header = ttk.Frame(content)
         source_header.pack(fill="x")
-        ttk.Label(source_header, text="Original text (Swedish)").pack(side="left")
+        ttk.Label(
+            source_header,
+            text="Swedish narration (after the name and a 1-second pause)",
+        ).pack(side="left")
         translate_button = ttk.Button(
             source_header,
             text="Translate to English (local/free)",
@@ -2229,7 +3745,16 @@ class FloorballSketch:
         )
         source_text_widget.pack(fill="both", expand=True, pady=(2, 8))
 
-        ttk.Label(content, text="English text sent to ElevenLabs").pack(anchor="w")
+        ttk.Label(content, text="Exercise name").pack(anchor="w")
+        english_title_entry = ttk.Entry(content, textvariable=english_title_var)
+        english_title_entry.pack(fill="x", pady=(2, 8))
+
+        speech_header = ttk.Frame(content)
+        speech_header.pack(fill="x")
+        ttk.Label(
+            speech_header,
+            text="English exercise narration",
+        ).pack(side="left")
         speech_text_widget = tk.Text(
             content,
             height=5,
@@ -2244,24 +3769,17 @@ class FloorballSketch:
         )
         speech_text_widget.pack(fill="both", expand=True, pady=(2, 8))
 
-        narration_texts = {
-            "Intro voice-over": {
-                "source": self.voice_intro_text_source,
-                "english": self.voice_intro_text_english,
-            },
-            "Voice-over after intro": {
-                "source": self.voice_audio_text_source,
-                "english": self.voice_audio_text_english,
-            },
+        narration_text = {
+            "source": self.voice_audio_text_source,
+            "english": self.voice_audio_text_english,
         }
-        current_target = target_var.get()
         source_text_widget.insert(
             "1.0",
-            narration_texts[target_var.get()]["source"],
+            narration_text["source"],
         )
         speech_text_widget.insert(
             "1.0",
-            narration_texts[target_var.get()]["english"],
+            _english_narration_from_text(narration_text["english"]),
         )
 
         status_var = tk.StringVar(value="")
@@ -2283,64 +3801,53 @@ class FloorballSketch:
         )
         generate_button.pack(side="right", padx=(0, 6))
 
-        def persist_narration_texts(target, source_text, english_text):
-            narration_texts[target] = {
-                "source": source_text,
-                "english": english_text,
-            }
-            if target == "Intro voice-over":
-                self.voice_intro_text_source = source_text
-                self.voice_intro_text_english = english_text
-            else:
-                self.voice_audio_text_source = source_text
-                self.voice_audio_text_english = english_text
+        def persist_narration_texts(source_text, english_text):
+            narration_text["source"] = source_text
+            narration_text["english"] = english_text
+            self._set_voice_audio_text_source(source_text)
+            self.voice_audio_text_english = english_text
 
         def save_current_narration_texts():
+            swedish_name = swedish_name_var.get().strip()
+            if swedish_name:
+                self.exercise_name_swedish_var.set(swedish_name)
+            english_text = speech_text_widget.get("1.0", "end-1c").strip()
+            english_name = english_title_var.get().strip()
+            if english_name:
+                self.exercise_name_var.set(english_name)
+                self.exercise_name_english_var.set(english_name)
+            self.firestore_exercise_id_var.set(firestore_id_var.get().strip())
             persist_narration_texts(
-                current_target,
                 source_text_widget.get("1.0", "end-1c").strip(),
-                speech_text_widget.get("1.0", "end-1c").strip(),
+                english_text,
             )
-
-        def select_voice_target(_event=None):
-            nonlocal current_target
-            save_current_narration_texts()
-            current_target = target_var.get()
-            narration = narration_texts[current_target]
-            source_text_widget.delete("1.0", "end")
-            source_text_widget.insert("1.0", narration["source"])
-            speech_text_widget.delete("1.0", "end")
-            speech_text_widget.insert("1.0", narration["english"])
-
-        target_combo.bind("<<ComboboxSelected>>", select_voice_target)
 
         def close_dialog():
             save_current_narration_texts()
             dialog.destroy()
 
-        def finish_translation(translation, error, target, source_text):
+        def finish_translation(translation, error, source_text):
             if not dialog.winfo_exists():
                 return
             translate_button.configure(state="normal")
             source_text_widget.configure(state="normal")
+            english_title_entry.configure(state="normal")
             speech_text_widget.configure(state="normal")
-            target_combo.configure(state="readonly")
             generate_button.configure(state="normal")
             if error is not None:
                 status_var.set(f"Could not translate text: {error}")
                 messagebox.showerror(APP_TITLE, str(error), parent=dialog)
                 return
-            narration_texts[target]["source"] = source_text
-            narration_texts[target]["english"] = translation
-            persist_narration_texts(target, source_text, translation)
-            if target_var.get() == target:
-                speech_text_widget.delete("1.0", "end")
-                speech_text_widget.insert("1.0", translation)
+            english_text = translation.strip()
+            narration_text["source"] = source_text
+            narration_text["english"] = english_text
+            persist_narration_texts(source_text, english_text)
+            speech_text_widget.delete("1.0", "end")
+            speech_text_widget.insert("1.0", english_text)
             status_var.set(f"Translated locally with {DEFAULT_OLLAMA_MODEL}.")
 
         def translate():
             source_text = source_text_widget.get("1.0", "end-1c").strip()
-            target = current_target
             if not source_text:
                 messagebox.showwarning(
                     APP_TITLE,
@@ -2351,8 +3858,8 @@ class FloorballSketch:
                 return
             translate_button.configure(state="disabled")
             source_text_widget.configure(state="disabled")
+            english_title_entry.configure(state="disabled")
             speech_text_widget.configure(state="disabled")
-            target_combo.configure(state="disabled")
             generate_button.configure(state="disabled")
             status_var.set(f"Translating locally with {DEFAULT_OLLAMA_MODEL}...")
 
@@ -2367,7 +3874,6 @@ class FloorballSketch:
                     finish_translation,
                     result[0],
                     result[1],
-                    target,
                     source_text,
                 )
 
@@ -2390,11 +3896,24 @@ class FloorballSketch:
                 voice_labels[label] = voice["voice_id"]
                 options.append(label)
             voice_combo.configure(values=options)
-            if options:
-                voice_id_var.set(options[0])
-                status_var.set(f"Loaded {len(options)} voice(s).")
+            preferred_voice = find_default_voice(voices)
+            if preferred_voice is not None:
+                preferred_label = (
+                    f"{preferred_voice['name']} ({preferred_voice['voice_id']})"
+                )
+                voice_id_var.set(preferred_label)
+                status_var.set(
+                    f"Loaded {len(options)} voice(s); selected {DEFAULT_VOICE_NAME}."
+                )
             else:
-                status_var.set("No voices were returned by ElevenLabs.")
+                voice_id_var.set("")
+                if options:
+                    status_var.set(
+                        f"Default voice {DEFAULT_VOICE_NAME!r} was not found. "
+                        "Choose a voice from the list."
+                    )
+                else:
+                    status_var.set("No voices were returned by ElevenLabs.")
 
         def load_voices():
             api_key = api_key_var.get().strip()
@@ -2427,9 +3946,11 @@ class FloorballSketch:
         load_voices_button.configure(command=load_voices)
 
         def finish_generation(
-            output_path,
+            swedish_output_path,
+            english_output_path,
+            swedish_character_cost,
+            english_character_cost,
             error,
-            target,
             source_text,
             english_text,
         ):
@@ -2437,20 +3958,40 @@ class FloorballSketch:
                 return
             generate_button.configure(state="normal")
             source_text_widget.configure(state="normal")
+            english_title_entry.configure(state="normal")
             speech_text_widget.configure(state="normal")
-            target_combo.configure(state="readonly")
             if error is not None:
                 status_var.set(f"Could not generate audio: {error}")
                 messagebox.showerror(APP_TITLE, str(error), parent=dialog)
                 return
-            persist_narration_texts(target, source_text, english_text)
-            variable = (
-                self.voice_intro_var
-                if target == "Intro voice-over"
-                else self.voice_audio_var
+            persist_narration_texts(source_text, english_text)
+            swedish_display_path = _portable_audio_path(str(swedish_output_path))
+            english_display_path = _portable_audio_path(str(english_output_path))
+            self.voice_audio_swedish_var.set(swedish_display_path)
+            self.voice_audio_english_var.set(english_display_path)
+            swedish_cost_text = (
+                f"{swedish_character_cost} credits"
+                if swedish_character_cost is not None
+                else "not reported"
             )
-            variable.set(str(output_path))
-            self.status_var.set(f"Generated ElevenLabs voice-over: {output_path}")
+            english_cost_text = (
+                f"{english_character_cost} credits"
+                if english_character_cost is not None
+                else "not reported"
+            )
+            cost_summary = (
+                f"ElevenLabs credits used: Swedish {swedish_cost_text}; "
+                f"English {english_cost_text}."
+            )
+            self.status_var.set(
+                f"Generated ElevenLabs MP3s. {cost_summary}"
+            )
+            messagebox.showinfo(
+                APP_TITLE,
+                f"{cost_summary}\n\nSaved files:\n"
+                f"{swedish_display_path}\n{english_display_path}",
+                parent=dialog,
+            )
             dialog.destroy()
 
         def generate():
@@ -2458,7 +3999,6 @@ class FloorballSketch:
             voice_selection = voice_id_var.get().strip()
             source_text = source_text_widget.get("1.0", "end-1c").strip()
             english_text = speech_text_widget.get("1.0", "end-1c").strip()
-            target = current_target
             if not api_key:
                 messagebox.showwarning(
                     APP_TITLE,
@@ -2476,6 +4016,32 @@ class FloorballSketch:
                 )
                 voice_combo.focus_set()
                 return
+            swedish_name = swedish_name_var.get().strip()
+            if not swedish_name:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Enter the Swedish exercise name.",
+                    parent=dialog,
+                )
+                swedish_name_entry.focus_set()
+                return
+            english_name = english_title_var.get().strip()
+            if not english_name:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Enter the English exercise name.",
+                    parent=dialog,
+                )
+                english_title_entry.focus_set()
+                return
+            if not source_text:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "Enter the Swedish exercise narration.",
+                    parent=dialog,
+                )
+                source_text_widget.focus_set()
+                return
             if not english_text:
                 messagebox.showwarning(
                     APP_TITLE,
@@ -2484,41 +4050,64 @@ class FloorballSketch:
                 )
                 speech_text_widget.focus_set()
                 return
-            persist_narration_texts(target, source_text, english_text)
+            self.exercise_name_swedish_var.set(swedish_name)
+            self.exercise_name_var.set(english_name)
+            self.exercise_name_english_var.set(english_name)
+            self.firestore_exercise_id_var.set(firestore_id_var.get().strip())
+            persist_narration_texts(source_text, english_text)
             safe_name = "".join(
                 character if character.isalnum() or character in "-_ " else "_"
-                for character in self.exercise_name_var.get().strip()
+                for character in english_name
             ).strip().replace(" ", "_") or "exercise"
             timestamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
-            suffix = "intro" if target == "Intro voice-over" else "voice"
-            output_path = (
-                RENDER_OUTPUT_DIRECTORY
-                / "voiceovers"
-                / f"{safe_name}_{suffix}_{timestamp}.mp3"
+            voice_directory = VOICE_OUTPUT_DIRECTORY
+            swedish_output_path = (
+                voice_directory / f"{safe_name}_swedish_{timestamp}.mp3"
+            )
+            english_output_path = (
+                voice_directory / f"{safe_name}_english_{timestamp}.mp3"
             )
             generate_button.configure(state="disabled")
             source_text_widget.configure(state="disabled")
+            english_title_entry.configure(state="disabled")
             speech_text_widget.configure(state="disabled")
-            target_combo.configure(state="disabled")
             status_var.set("Generating speech...")
 
             def worker():
                 try:
-                    generated_path = generate_speech(
+                    generated_swedish_path, swedish_character_cost = generate_speech_with_pause(
                         api_key,
                         voice_id,
-                        english_text,
-                        output_path,
+                        swedish_name,
+                        source_text,
+                        "swedish",
+                        swedish_output_path,
                     )
-                    result = (generated_path, None)
-                except (RuntimeError, OSError, ValueError) as error:
-                    result = (None, error)
+                    generated_english_path, english_character_cost = generate_speech_with_pause(
+                        api_key,
+                        voice_id,
+                        english_name,
+                        english_text,
+                        "english",
+                        english_output_path,
+                    )
+                    result = (
+                        generated_swedish_path,
+                        generated_english_path,
+                        swedish_character_cost,
+                        english_character_cost,
+                        None,
+                    )
+                except (RuntimeError, OSError, ValueError, ImportError) as error:
+                    result = (None, None, None, None, error)
                 self.root.after(
                     0,
                     finish_generation,
                     result[0],
                     result[1],
-                    target,
+                    result[2],
+                    result[3],
+                    result[4],
                     source_text,
                     english_text,
                 )
@@ -2528,7 +4117,10 @@ class FloorballSketch:
         generate_button.configure(command=generate)
         dialog.protocol("WM_DELETE_WINDOW", close_dialog)
         dialog.grab_set()
-        api_key_entry.focus_set()
+        if configured_api_key:
+            load_voices()
+        else:
+            api_key_entry.focus_set()
 
     def _show_ai_prompt_dialog(self):
         if not self.players:
@@ -3093,9 +4685,16 @@ class FloorballSketch:
         self.frame_var.set(1)
         self.timeline_speed_var.set(1.0)
         self.exercise_name_var.set(suggestion["title"])
+        self.exercise_name_swedish_var.set("")
+        self.exercise_name_english_var.set("")
+        self.firestore_exercise_id_var.set("")
+        self.exercise_video_paths = {"swedish": "", "english": ""}
+        self._loaded_exercise_json_path = None
+        self._latest_render_firestore_id = ""
+        self._update_firebase_upload_menu_state()
         self.voice_audio_var.set("")
         self.voice_intro_var.set("")
-        self.voice_audio_text_source = ""
+        self._set_voice_audio_text_source("")
         self.voice_audio_text_english = ""
         self.voice_intro_text_source = ""
         self.voice_intro_text_english = ""
@@ -3116,14 +4715,58 @@ class FloorballSketch:
             self.canvas.bind(f"<ButtonPress-{button}>", self._pan_start)
             self.canvas.bind(f"<B{button}-Motion>", self._pan_drag)
             self.canvas.bind(f"<ButtonRelease-{button}>", self._pan_end)
-        self.root.bind("<Delete>", lambda _event: self._delete_selected_or_last_move())
+        self.root.bind("<Delete>", self._delete_shortcut)
 
-    def _install_space_bindtag(self, widget):
+    def _install_keyboard_bindtag(self, widget):
         tags = widget.bindtags()
-        if self._space_bindtag not in tags:
-            widget.bindtags((self._space_bindtag, *tags))
+        if self._keyboard_bindtag not in tags:
+            widget.bindtags((self._keyboard_bindtag, *tags))
         for child in widget.winfo_children():
-            self._install_space_bindtag(child)
+            self._install_keyboard_bindtag(child)
+
+    def _text_input_has_focus(self):
+        root = getattr(self, "root", None)
+        if root is None:
+            return False
+        try:
+            focused_widget = root.focus_get()
+        except tk.TclError:
+            return False
+        return isinstance(
+            focused_widget,
+            (tk.Entry, tk.Text, tk.Spinbox, ttk.Entry, ttk.Combobox, ttk.Spinbox),
+        )
+
+    def _toggle_start_move_at_playhead(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
+        enabled = not self.start_move_at_playhead_var.get()
+        self.start_move_at_playhead_var.set(enabled)
+        self._show_shortcut_toast(enabled)
+        return "break"
+
+    def _show_shortcut_toast(self, enabled):
+        self._shortcut_toast_generation += 1
+        generation = self._shortcut_toast_generation
+        state = "ON" if enabled else "OFF"
+        self.shortcut_toast_label.configure(
+            text=f"Start new moves at playhead: {state}"
+        )
+        self.shortcut_toast_label.place(
+            relx=1.0,
+            rely=1.0,
+            anchor="se",
+            x=-18,
+            y=-18,
+        )
+        self.root.after(
+            1800,
+            lambda: self._hide_shortcut_toast(generation),
+        )
+
+    def _hide_shortcut_toast(self, generation):
+        if generation == self._shortcut_toast_generation:
+            self.shortcut_toast_label.place_forget()
 
     def _hit_movement_path(self, x, y, tolerance=9):
         closest = None
@@ -3135,7 +4778,9 @@ class FloorballSketch:
                 None,
             )
             if not move.get("show_path", True) or (
-                player is not None and not player.get("show_paths", True)
+                move["type"] != BALL_TO_SPACE
+                and player is not None
+                and not player.get("show_paths", True)
             ):
                 continue
             if move["type"] == "ROTATE":
@@ -3187,11 +4832,18 @@ class FloorballSketch:
         self.current_stroke = []
         self.selected_player = move["player"]
         self.current_move_type.set(move["type"])
+        if move["type"] == BALL_TO_SPACE:
+            self.move_ball_var.set(move["ball_id"])
+        self._update_ball_to_space_control()
         self._update_flip_pass_control()
         self.path_style.set(
             "Straight" if move.get("path_style") == "STRAIGHT" else "Smooth"
         )
-        self.receiver_var.set(move.get("receiver") or "—")
+        self.receiver_var.set(
+            move.get("target_player", "—")
+            if move.get("type") == "STEAL"
+            else move.get("receiver") or "—"
+        )
         self.direct_pass_var.set(bool(move.get("direct_pass", False)))
         self.flip_pass_var.set(bool(move.get("flip_pass", False)))
         self.shot_outcome_var.set(
@@ -3237,10 +4889,8 @@ class FloorballSketch:
             points[0] = start
             self._record_undo(self._redraw_undo_state)
             move["points"] = points
-            if move["type"] == "PASS":
-                move["flip_pass"] = bool(self.flip_pass_var.get())
             following_move = None
-            if move["type"] not in ("PASS", "SHOT"):
+            if move["type"] not in ("PASS", "SHOT", BALL_TO_SPACE):
                 following_move = min(
                     (
                         candidate for candidate in self.moves
@@ -3273,6 +4923,7 @@ class FloorballSketch:
         self._draw_timeline()
 
     def _capture_undo_state(self):
+        self._sync_voice_audio_text_source()
         return {
             "players": deepcopy(self.players),
             "queues": deepcopy(self.queues),
@@ -3301,8 +4952,17 @@ class FloorballSketch:
                 if hasattr(self, "player_number_var") else ""
             ),
             "exercise_name": self.exercise_name_var.get(),
+            "exercise_name_swedish": self.exercise_name_swedish_var.get(),
+            "exercise_name_english": self.exercise_name_english_var.get(),
+            "exercise_completed": getattr(self, "exercise_completed", False),
+            "firestore_exercise_id": self.firestore_exercise_id_var.get(),
+            "exercise_video_paths": deepcopy(
+                getattr(self, "exercise_video_paths", {"swedish": "", "english": ""})
+            ),
             "goal_placement": self.goal_placement_var.get(),
             "voice_audio": self.voice_audio_var.get(),
+            "voice_audio_swedish": self.voice_audio_swedish_var.get(),
+            "voice_audio_english": self.voice_audio_english_var.get(),
             "voice_intro": self.voice_intro_var.get(),
             "voice_audio_text_source": self.voice_audio_text_source,
             "voice_audio_text_english": self.voice_audio_text_english,
@@ -3318,6 +4978,9 @@ class FloorballSketch:
 
     def _record_undo(self, state=None):
         self.undo_stack.append(state if state is not None else self._capture_undo_state())
+        redo_stack = getattr(self, "redo_stack", None)
+        if redo_stack is not None:
+            redo_stack.clear()
 
     def _update_player_ball_controls(self):
         controls = getattr(self, "player_ball_controls", None)
@@ -3379,10 +5042,20 @@ class FloorballSketch:
         self.frame_var.set(1)
         self.timeline_speed_var.set(1.0)
         self.exercise_name_var.set("Floorball exercise")
+        self.exercise_name_swedish_var.set("")
+        self.exercise_name_english_var.set("")
+        self.firestore_exercise_id_var.set("")
+        self.exercise_video_paths = {"swedish": "", "english": ""}
+        self._loaded_exercise_json_path = None
+        self.exercise_completed = False
+        self._latest_render_firestore_id = ""
+        self._update_firebase_upload_menu_state()
         self.goal_placement_var.set("None")
         self.voice_audio_var.set("")
+        self.voice_audio_swedish_var.set("")
+        self.voice_audio_english_var.set("")
         self.voice_intro_var.set("")
-        self.voice_audio_text_source = ""
+        self._set_voice_audio_text_source("")
         self.voice_audio_text_english = ""
         self.voice_intro_text_source = ""
         self.voice_intro_text_english = ""
@@ -3394,11 +5067,34 @@ class FloorballSketch:
         self.status_var.set("New exercise. Place players to get started.")
 
     def _undo(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
         if not self.undo_stack:
             self.status_var.set("Nothing to undo.")
             return "break"
 
+        redo_state = self._capture_undo_state()
         state = self.undo_stack.pop()
+        self.redo_stack.append(redo_state)
+        self._restore_undo_state(state)
+        self.status_var.set("Undid the last action.")
+        return "break"
+
+    def _redo(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
+        if not self.redo_stack:
+            self.status_var.set("Nothing to redo.")
+            return "break"
+
+        undo_state = self._capture_undo_state()
+        state = self.redo_stack.pop()
+        self.undo_stack.append(undo_state)
+        self._restore_undo_state(state)
+        self.status_var.set("Redid the last action.")
+        return "break"
+
+    def _restore_undo_state(self, state):
         self.players = state["players"]
         self.queues = state.get("queues", [])
         self.equipment = state.get("equipment", [])
@@ -3431,10 +5127,29 @@ class FloorballSketch:
         if hasattr(self, "player_number_var"):
             self.player_number_var.set(state.get("player_number", ""))
         self.exercise_name_var.set(state.get("exercise_name", "Floorball exercise"))
+        self.exercise_name_swedish_var.set(
+            state.get("exercise_name_swedish", "")
+        )
+        self.exercise_name_english_var.set(state.get("exercise_name_english", ""))
+        self.exercise_completed = state.get("exercise_completed", False) is True
+        self.firestore_exercise_id_var.set(state.get("firestore_exercise_id", ""))
+        self.exercise_video_paths = deepcopy(
+            state.get("exercise_video_paths", {"swedish": "", "english": ""})
+        )
+        self._latest_render_firestore_id = state.get("firestore_exercise_id", "").strip()
+        self._update_firebase_upload_menu_state()
         self.goal_placement_var.set(state.get("goal_placement", "None"))
-        self.voice_audio_var.set(state.get("voice_audio", ""))
+        legacy_voice_audio = state.get("voice_audio", "")
+        self.voice_audio_swedish_var.set(
+            state.get("voice_audio_swedish", legacy_voice_audio)
+        )
+        self.voice_audio_english_var.set(
+            state.get("voice_audio_english", legacy_voice_audio)
+        )
         self.voice_intro_var.set(state.get("voice_intro", ""))
-        self.voice_audio_text_source = state.get("voice_audio_text_source", "")
+        self._set_voice_audio_text_source(
+            state.get("voice_audio_text_source", "")
+        )
         self.voice_audio_text_english = state.get("voice_audio_text_english", "")
         self.voice_intro_text_source = state.get("voice_intro_text_source", "")
         self.voice_intro_text_english = state.get("voice_intro_text_english", "")
@@ -3453,7 +5168,17 @@ class FloorballSketch:
         self.order_var.set(state["order"])
         self._refresh_players()
         self._frame_changed()
-        self.status_var.set("Undid the last action.")
+
+    def _hide_arrows_shortcut(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
+        self._hide_arrows_up_to_playhead()
+        return "break"
+
+    def _unhide_arrows_shortcut(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
+        self._unhide_all_arrows()
         return "break"
 
     def _set_mode(self, mode):
@@ -3463,7 +5188,11 @@ class FloorballSketch:
         self._update_mode_buttons()
         if mode == "select":
             self.status_var.set(
-                "Drag players or queues to reposition; drag a direction arrow to rotate."
+                "Drag players, queues, goals, or equipment to reposition."
+            )
+        elif mode == "place_cone_line":
+            self.status_var.set(
+                "Drag from a start point horizontally or vertically to place the cone line."
             )
         elif mode.startswith("add_"):
             self.selected_player = None
@@ -3503,6 +5232,51 @@ class FloorballSketch:
     def _show_goalkeeper_menu(self):
         button = self.mode_buttons["add_GK"]
         self.goalkeeper_menu.tk_popup(button.winfo_rootx(), button.winfo_rooty() + button.winfo_height())
+
+    def _show_cone_line_dialog(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Place a cone line")
+        dialog.transient(self.root)
+        dialog.resizable(False, False)
+        dialog.grab_set()
+        ttk.Label(
+            dialog,
+            text="Choose the line span and cone count:",
+            padding=(16, 14, 16, 8),
+        ).pack(anchor="w")
+        ttk.Label(
+            dialog,
+            text="The line follows the rink's horizontal or vertical axis.",
+            padding=(16, 0, 16, 10),
+        ).pack(anchor="w")
+        for label, span_fraction, count in (
+            ("Planbredd — 10 cones", 1.0, 10),
+            ("½ planbredd — 5 cones", 0.5, 5),
+        ):
+            ttk.Button(
+                dialog,
+                text=label,
+                command=lambda span=span_fraction, number=count: self._start_cone_line(
+                    dialog,
+                    span,
+                    number,
+                ),
+            ).pack(fill="x", padx=16, pady=4)
+        ttk.Button(
+            dialog,
+            text="Cancel",
+            command=dialog.destroy,
+        ).pack(anchor="e", padx=16, pady=(8, 14))
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.bind("<Escape>", lambda _event: dialog.destroy())
+
+    def _start_cone_line(self, dialog, span_fraction, count):
+        dialog.destroy()
+        self._cone_line_span_fraction = span_fraction
+        self._cone_line_count = count
+        self._cone_line_drag_start = None
+        self._cone_line_drag_current = None
+        self._set_mode("place_cone_line")
 
     def _show_unnumbered_menu(self):
         button = self.mode_buttons["add_U"]
@@ -3831,11 +5605,48 @@ class FloorballSketch:
                         radius=5 * scale,
                     )
 
+        line_start = getattr(self, "_cone_line_drag_start", None)
+        line_current = getattr(self, "_cone_line_drag_current", None)
+        if line_start is not None and line_current is not None:
+            positions = cone_line_positions(
+                self._to_norm(*line_start),
+                self._to_norm(*line_current),
+                self._cone_line_span_fraction,
+                self._cone_line_count,
+            )
+            if positions:
+                first = self._to_canvas(positions[0])
+                last = self._to_canvas(positions[-1])
+                self.canvas.create_line(
+                    *first,
+                    *last,
+                    fill="#ffffff",
+                    width=normal_line,
+                    dash=movement_dash,
+                )
+                for position in positions:
+                    x, y = self._to_canvas(position)
+                    self.canvas.create_polygon(
+                        x,
+                        y - 6 * scale,
+                        x - 5 * scale,
+                        y + 5 * scale,
+                        x + 5 * scale,
+                        y + 5 * scale,
+                        fill="#ff8c32",
+                        outline="#ffffff",
+                        width=thin_line,
+                    )
+
         players_by_id = {item["id"]: item for item in self.players}
         ball_assignments = self._ball_move_assignments()
         for move in self._timed_moves():
             player = players_by_id.get(move["player"])
-            if not move.get("show_path", True) or (player is not None and not player.get("show_paths", True)):
+            if not move.get("show_path", True) or (
+                move["type"] != BALL_TO_SPACE
+                and player is not None
+                and not player.get("show_paths", True)
+            ):
                 continue
             if not self._ball_path_visible(move, ball_assignments):
                 continue
@@ -3852,8 +5663,14 @@ class FloorballSketch:
                 is_dribble = move["type"] == "DRIBBLE"
                 if is_shot:
                     points = [points[0], points[-1]]
-                color = "#f0529c" if is_shot else self._movement_color(move)
-                dash = movement_dash if move["type"] == "PASS" else None
+                color = (
+                    "#f0529c"
+                    if is_shot
+                    else "#f4c542"
+                    if move["type"] == BALL_TO_SPACE
+                    else self._movement_color(move)
+                )
+                dash = movement_dash if move["type"] in ("PASS", BALL_TO_SPACE) else None
                 flat = [coordinate for point in points for coordinate in point]
                 active = move["start_frame"] <= frame <= move["end_frame"]
                 selected = any(
@@ -3934,6 +5751,16 @@ class FloorballSketch:
                         self.canvas.create_line(
                             *wing, *arrow_points[-1], fill=color, width=bold_line
                         )
+            elif self.current_move_type.get() == BALL_TO_SPACE:
+                flat = [coordinate for point in points for coordinate in point]
+                self.canvas.create_line(
+                    *flat,
+                    fill="#f4c542",
+                    width=bold_line,
+                    dash=movement_dash,
+                    arrow=tk.LAST,
+                    arrowshape=movement_arrow_shape,
+                )
             else:
                 flat = [coordinate for point in points for coordinate in point]
                 self.canvas.create_line(
@@ -3973,9 +5800,10 @@ class FloorballSketch:
             else:
                 self.canvas.create_oval(x - radius, y - radius, x + radius, y + radius,
                                         fill=color, outline=outline, width=bold_line)
+                label_size = 7 if player.get("numbered", True) is False else 9
                 self.canvas.create_text(x, y, text=self._player_label(player),
                                         fill=self._player_text_color(player),
-                                        font=("Segoe UI", max(6, round(9 * scale)), "bold"))
+                                        font=("Segoe UI", max(6, round(label_size * scale)), "bold"))
         for queue in self.queues:
             x, y = self._to_canvas((queue["x"], queue["y"]))
             color = "#c43232" if queue["team"] == "R" else "#2463ae"
@@ -3996,6 +5824,60 @@ class FloorballSketch:
                     width=normal_line,
                 )
         self._draw_preview_ball()
+        self._draw_video_text_overlays(
+            frame,
+            (left, top, right, bottom),
+            scale,
+        )
+
+    def _draw_video_text_overlays(self, frame, bounds, scale):
+        left, top, right, bottom = bounds
+        margin = 18 * scale
+        font_size = max(
+            10,
+            round((bottom - top) * 0.045 * VIDEO_TEXT_SIZE_MULTIPLIER),
+        )
+        outline = max(1, round(2 * scale))
+        text_width = max(80, round((right - left) * 0.42))
+        positions = {
+            "top_left": (left + margin, top + margin, "nw", "left"),
+            "top_right": (right - margin, top + margin, "ne", "right"),
+            "bottom_left": (left + margin, bottom - margin, "sw", "left"),
+            "bottom_right": (right - margin, bottom - margin, "se", "right"),
+        }
+        for overlay in getattr(self, "video_text_overlays", []):
+            if not (
+                int(overlay["start_frame"]) <= frame
+                < int(overlay["end_frame"])
+            ):
+                continue
+            x, y, anchor, justify = positions[overlay["quadrant"]]
+            options = {
+                "text": overlay["text"],
+                "anchor": anchor,
+                "justify": justify,
+                "width": text_width,
+                "font": ("Segoe UI", font_size, "bold"),
+                "tags": ("video_text_preview",),
+            }
+            for dx, dy in (
+                (-outline, 0),
+                (outline, 0),
+                (0, -outline),
+                (0, outline),
+            ):
+                self.canvas.create_text(
+                    x + dx,
+                    y + dy,
+                    fill="#102a36",
+                    **options,
+                )
+            self.canvas.create_text(
+                x,
+                y,
+                fill="white",
+                **options,
+            )
 
     def _current_frame(self):
         try:
@@ -4102,6 +5984,7 @@ class FloorballSketch:
             self.selected_timeline_moves = []
             dialog.destroy()
             self._draw_timeline()
+            self._draw()
             self.status_var.set(
                 f"Added video text at frame {start_frame}; resize its timeline block to adjust duration."
             )
@@ -4116,6 +5999,38 @@ class FloorballSketch:
         dialog.bind("<Escape>", lambda _event: dialog.destroy())
         dialog.bind("<Control-Return>", lambda _event: save_text())
         self.root.wait_window(dialog)
+
+    def _add_player_labels(self):
+        if self.playing:
+            self.status_var.set("Stop playback before adding player labels.")
+            return
+        if not self.players:
+            self.status_var.set("Add players before adding player labels.")
+            return
+
+        start_frame = self._current_frame()
+        interval = {
+            "type": "LABELS",
+            "order": max(
+                (item.get("order", 0) for item in self.label_intervals),
+                default=0,
+            ) + 1,
+            "start_frame": start_frame,
+            "end_frame": start_frame + 3 * FRAME_RATE,
+        }
+        self._record_undo()
+        self.label_intervals.append(interval)
+        self.selected_timeline_label_interval = interval
+        self.selected_timeline_text_overlay = None
+        self.selected_timeline_pause = None
+        self.selected_timeline_move = None
+        self.selected_timeline_moves = []
+        self.selected_timeline_ball = None
+        self._draw()
+        self._draw_timeline()
+        self.status_var.set(
+            f"Added player labels at frame {start_frame}; resize the timeline block to adjust duration."
+        )
 
     @staticmethod
     def _pause_duration_frames(pause):
@@ -4418,6 +6333,8 @@ class FloorballSketch:
             }
             if move["type"] == "ROTATE":
                 player_event["label"] = "Rotate"
+            elif move["type"] == "STEAL":
+                player_event["label"] = f"Take from {move.get('target_player', '?')}"
             if move["type"] == "PASS" and move.get("flip_pass"):
                 player_event["label"] = "Flip-pass"
             if (
@@ -4460,7 +6377,8 @@ class FloorballSketch:
                             int(locomotion["end_frame"]),
                         ),
                     )
-            player_moves.setdefault(move["player"], []).append(player_event)
+            if move["type"] != BALL_TO_SPACE:
+                player_moves.setdefault(move["player"], []).append(player_event)
             ball_id = assignments.get(move["order"])
             if ball_id in ball_moves:
                 ball_start = self._ball_move_start_frame(move, initial_pass_order)
@@ -4475,6 +6393,16 @@ class FloorballSketch:
                     "track": "ball",
                     "start": ball_start,
                     "end": ball_start + travel_duration,
+                    **(
+                        {"label": f"Take from {move.get('target_player', '?')}"}
+                        if move["type"] == "STEAL"
+                        else {}
+                    ),
+                    **(
+                        {"label": "Move to space"}
+                        if move["type"] == BALL_TO_SPACE
+                        else {}
+                    ),
                     **({"label": "Flip-pass"} if move.get("flip_pass") else {}),
                 })
 
@@ -4552,7 +6480,7 @@ class FloorballSketch:
                 "fixed_intro": True,
             })
             rows.append({
-                "label": "Labels (drag to add)",
+                "label": "Player labels",
                 "kind": "labels",
                 "events": label_events,
             })
@@ -4596,6 +6524,14 @@ class FloorballSketch:
                 for event in row["events"]:
                     event["start"] = self._frame_to_display_frame(event["start"])
                     event["end"] = self._frame_to_display_frame(event["end"])
+                    if event["track"] == "video_text":
+                        duration = (
+                            max(0, event["end"] - event["start"])
+                            / FRAME_RATE
+                        )
+                        event["label"] = (
+                            f"{event['label']} ({duration:g}s)"
+                        )
             lane_ends = []
             for event in sorted(
                 row["events"],
@@ -4623,6 +6559,8 @@ class FloorballSketch:
         canvas = self.timeline_canvas
         if canvas is None or not canvas.winfo_exists():
             return
+        self._update_steal_ball_control()
+        self._update_ball_to_space_control()
         self._draw_visibility_icons()
         canvas.delete("all")
         label_width = 180
@@ -5032,7 +6970,7 @@ class FloorballSketch:
                 )
                 self._playback_pause_index = index + 1
                 self._playback_pause_seek_index = index
-                self.frame_var.set(int(pause["frame"]))
+                self._set_frame_without_audio_sync(int(pause["frame"]))
                 self._finish_timeline_seek()
                 return
             offset += duration
@@ -5040,7 +6978,7 @@ class FloorballSketch:
         self._playback_pause_elapsed = 0
         self._playback_pause_remaining = 0
         self._playback_pause_seek_index = None
-        self.frame_var.set(max(1, display_frame - offset))
+        self._set_frame_without_audio_sync(max(1, display_frame - offset))
         self._finish_timeline_seek()
 
     def _finish_timeline_seek(self):
@@ -5164,40 +7102,7 @@ class FloorballSketch:
                     return
                 if x < label_width:
                     return
-                self.label_intervals = getattr(self, "label_intervals", [])
-                undo_state = self._capture_undo_state()
-                order = max(
-                    (interval.get("order", 0) for interval in self.label_intervals),
-                    default=0,
-                ) + 1
-                interval = {
-                    "type": "LABELS",
-                    "order": order,
-                    "start_frame": frame,
-                    "end_frame": frame + 1,
-                }
-                self.label_intervals.append(interval)
-                self.selected_timeline_label_interval = interval
-                self.selected_timeline_text_overlay = None
-                self.selected_timeline_pause = None
-                self.selected_timeline_move = None
-                self.selected_timeline_moves = []
-                self.selected_timeline_ball = None
                 self._seek_timeline_to_x(x, label_width)
-                self.timeline_drag = {
-                    "move": interval,
-                    "kind": "labels",
-                    "mode": "create_label",
-                    "start": frame,
-                    "end": frame + 1,
-                    "x": x,
-                    "ripple": False,
-                    "ripple_moves": [],
-                    "frame_scale": 1,
-                    "undo_state": undo_state,
-                }
-                self._draw()
-                self._draw_timeline()
                 return
 
             interval = event_layout["move"]
@@ -5380,20 +7285,6 @@ class FloorballSketch:
             )
             self._draw_timeline()
             return
-        elif drag["mode"] == "create_label":
-            interval = drag["move"]
-            current_frame = self._display_frame_to_timeline_frame(
-                self._frame_to_display_frame(drag["start"]) + delta
-            )
-            interval["start_frame"] = min(drag["start"], current_frame)
-            interval["end_frame"] = max(
-                drag["start"] + 1,
-                current_frame,
-            )
-            self.frame_var.set(current_frame)
-            self._draw()
-            self._draw_timeline()
-            return
         elif drag["mode"] == "resize_start":
             target_frame = self._display_frame_to_timeline_frame(
                 self._frame_to_display_frame(drag["start"]) + delta
@@ -5537,6 +7428,7 @@ class FloorballSketch:
                 else:
                     status = "Timeline updated; movement timing will be used in preview and Blender."
                 self.status_var.set(status)
+                self._draw()
 
     def _timeline_mousewheel(self, event, x11_direction=None):
         if x11_direction is not None:
@@ -5645,6 +7537,14 @@ class FloorballSketch:
         self._frame_changed()
         return True
 
+    def _set_frame_without_audio_sync(self, frame):
+        previous_suppression = getattr(self, "_suppress_audio_frame_sync", False)
+        self._suppress_audio_frame_sync = True
+        try:
+            self.frame_var.set(frame)
+        finally:
+            self._suppress_audio_frame_sync = previous_suppression
+
     def _frame_changed(self, *_args):
         frame = self._current_frame()
         pause_seek_index = getattr(self, "_playback_pause_seek_index", None)
@@ -5672,7 +7572,10 @@ class FloorballSketch:
             and self.playing
             and not self._suppress_audio_frame_sync
         ):
-            self._sync_audio_preview(self._display_playhead_frame())
+            self._sync_audio_preview(
+                self._display_playhead_frame(),
+                force_restart=True,
+            )
         elif (
             self.sound_preview_enabled
             and getattr(self, "_audio_preview_paused", False)
@@ -5684,7 +7587,7 @@ class FloorballSketch:
             import pygame
 
             if pygame.mixer.get_init() is None:
-                pygame.mixer.init()
+                pygame.mixer.init(buffer=AUDIO_PREVIEW_MIXER_BUFFER)
             self._audio_preview_backend = pygame
         return self._audio_preview_backend
 
@@ -5729,8 +7632,10 @@ class FloorballSketch:
     def _sync_audio_preview(self, frame, force_restart=False):
         if not self.sound_preview_enabled:
             return
-        path = self.voice_audio_var.get().strip()
-        if not path or not Path(path).is_file():
+        path = _resolve_audio_path(self.voice_audio_var.get().strip())
+        if not path:
+            return
+        if not Path(path).is_file():
             self._audio_preview_failed(
                 FileNotFoundError("Choose an existing Voice-over after intro file.")
             )
@@ -5742,6 +7647,7 @@ class FloorballSketch:
             return
         try:
             backend = self._get_audio_preview_backend()
+            start_seconds = max(0, int(frame) - 1) / FRAME_RATE
             if (
                 path == self._audio_preview_path
                 and self.playing
@@ -5752,9 +7658,11 @@ class FloorballSketch:
                 backend.mixer.music.stop()
                 backend.mixer.music.load(path)
                 self._audio_preview_path = path
-            backend.mixer.music.play(
-                start=max(0, int(frame) - 1) / FRAME_RATE
-            )
+            if start_seconds > 0:
+                backend.mixer.music.play(start=start_seconds)
+            else:
+                backend.mixer.music.play()
+            self._audio_preview_start_seconds = start_seconds
             self._audio_preview_paused = False
         except (OSError, pygame.error) as error:
             self._audio_preview_failed(error)
@@ -5773,10 +7681,9 @@ class FloorballSketch:
         button = getattr(self, "sound_preview_button", None)
         if button is None:
             return
-        path = self.voice_audio_var.get().strip()
+        path = _resolve_audio_path(self.voice_audio_var.get().strip())
         available = bool(path and Path(path).is_file())
         if not available and self.sound_preview_enabled:
-            self.sound_preview_enabled = False
             self._stop_audio_preview()
         button.configure(
             text="Sound on" if self.sound_preview_enabled else "Sound off",
@@ -5810,12 +7717,19 @@ class FloorballSketch:
                 force_restart=True,
             )
 
+    def _language_audio_paths_changed(self, *_args):
+        english_path = self.voice_audio_english_var.get().strip()
+        swedish_path = self.voice_audio_swedish_var.get().strip()
+        preview_path = swedish_path or english_path
+        if self.voice_audio_var.get() != preview_path:
+            self.voice_audio_var.set(preview_path)
+
     def _toggle_sound_preview(self):
-        if self.sound_preview_enabled:
+        if getattr(self, "sound_preview_enabled", False):
             self.sound_preview_enabled = False
             self._stop_audio_preview()
         else:
-            path = self.voice_audio_var.get().strip()
+            path = _resolve_audio_path(self.voice_audio_var.get().strip())
             if not path or not Path(path).is_file():
                 return
             self.sound_preview_enabled = True
@@ -5829,7 +7743,7 @@ class FloorballSketch:
     def _scale_frame_changed(self, value):
         frame = max(1, round(float(value)))
         if self._current_frame() != frame:
-            self.frame_var.set(frame)
+            self._set_frame_without_audio_sync(frame)
             if self.sound_preview_enabled and self.playing:
                 self._sync_audio_preview(
                     self._display_playhead_frame(),
@@ -5853,7 +7767,7 @@ class FloorballSketch:
         restart_at_beginning = self._current_frame() >= self._max_frame()
         if restart_at_beginning:
             self._stop_audio_preview()
-            self.frame_var.set(1)
+            self._set_frame_without_audio_sync(1)
             resuming_pause = False
         if not resuming_pause:
             pauses = sorted(self.pause_intervals, key=lambda pause: pause["frame"])
@@ -5891,17 +7805,97 @@ class FloorballSketch:
             self._play_next_frame()
 
     def _space_playback(self, _event=None):
-        focused_widget = self.root.focus_get()
-        if isinstance(
-            focused_widget,
-            (tk.Entry, tk.Text, tk.Spinbox, ttk.Entry, ttk.Combobox, ttk.Spinbox),
-        ):
+        if self._text_input_has_focus():
             return None
         self._toggle_playback()
         return "break"
 
+    def _sync_playhead_to_audio(self):
+        if not getattr(self, "sound_preview_enabled", False):
+            return False
+        backend = getattr(self, "_audio_preview_backend", None)
+        if backend is None:
+            return False
+        try:
+            if (
+                backend.mixer.get_init() is None
+                or not backend.mixer.music.get_busy()
+            ):
+                return False
+            elapsed_milliseconds = backend.mixer.music.get_pos()
+        except backend.error:
+            return False
+        if (
+            not isinstance(elapsed_milliseconds, (int, float))
+            or elapsed_milliseconds < 0
+        ):
+            return False
+
+        display_seconds = (
+            getattr(self, "_audio_preview_start_seconds", 0.0)
+            + elapsed_milliseconds / 1000
+        )
+        display_frame = max(1, round(display_seconds * FRAME_RATE) + 1)
+        pauses = sorted(
+            getattr(self, "pause_intervals", []),
+            key=lambda item: int(item["frame"]),
+        )
+        offset = 0
+        for index, pause in enumerate(pauses):
+            pause_start = int(pause["frame"]) + offset
+            duration = self._pause_duration_frames(pause)
+            pause_end = pause_start + duration
+            if pause_start <= display_frame <= pause_end:
+                self._playback_pause_elapsed = display_frame - pause_start
+                self._playback_pause_remaining = pause_end - display_frame
+                self._playback_pause_index = index + 1
+                self._playback_pause_seek_index = index
+                self._set_frame_without_audio_sync(int(pause["frame"]))
+                return True
+            offset += duration
+
+        frame = self._display_frame_to_timeline_frame(display_frame)
+        self._playback_pause_elapsed = 0
+        self._playback_pause_remaining = 0
+        self._playback_pause_seek_index = None
+        self._playback_pause_index = next(
+            (
+                index
+                for index, pause in enumerate(pauses)
+                if int(pause["frame"]) >= frame
+            ),
+            len(pauses),
+        )
+        self._set_frame_without_audio_sync(frame)
+        return True
+
+    def _audio_preview_is_playing(self):
+        backend = getattr(self, "_audio_preview_backend", None)
+        if not self.sound_preview_enabled or backend is None:
+            return False
+        try:
+            return (
+                backend.mixer.get_init() is not None
+                and backend.mixer.music.get_busy()
+            )
+        except backend.error:
+            return False
+
     def _play_next_frame(self):
         if not self.playing:
+            return
+        previous_frame = self._current_frame()
+        previous_pause_elapsed = self._playback_pause_elapsed
+        if self._sync_playhead_to_audio():
+            if (
+                self._current_frame() == previous_frame
+                and self._playback_pause_elapsed != previous_pause_elapsed
+            ):
+                self._draw_timeline()
+            self.play_after_id = self.root.after(
+                round(1000 / FRAME_RATE),
+                self._play_next_frame,
+            )
             return
         if self._playback_pause_remaining > 0:
             self._playback_pause_elapsed += 1
@@ -5938,12 +7932,19 @@ class FloorballSketch:
                 )
                 return
         if self._current_frame() >= self._max_frame():
-            self.frame_var.set(1)
+            if self._audio_preview_is_playing():
+                self._set_frame_without_audio_sync(self._max_frame())
+                self.play_after_id = self.root.after(
+                    round(1000 / FRAME_RATE),
+                    self._play_next_frame,
+                )
+                return
+            self._set_frame_without_audio_sync(1)
             self._playback_pause_index = 0
             self._playback_pause_elapsed = 0
             self._sync_audio_preview(1, force_restart=True)
         else:
-            self.frame_var.set(self._current_frame() + 1)
+            self._set_frame_without_audio_sync(self._current_frame() + 1)
         self.play_after_id = self.root.after(
             round(1000 / FRAME_RATE),
             self._play_next_frame,
@@ -6042,7 +8043,7 @@ class FloorballSketch:
                 factor = min(1.0, (frame - move["start_frame"]) / duration)
                 facing_degrees = (start + delta * factor) % 360
                 continue
-            if move["type"] not in ("RUN", "BACKRUN", "DRIBBLE"):
+            if move["type"] not in ("RUN", "BACKRUN", "DRIBBLE", "STEAL"):
                 continue
             duration = max(1, move["end_frame"] - move["start_frame"])
             factor = min(1.0, (frame - move["start_frame"]) / duration)
@@ -6071,7 +8072,9 @@ class FloorballSketch:
             self._draw_floorball_icon(self.canvas, x, y, radius=6 * scale)
 
     def _ball_path_visible(self, move, assignments):
-        if move["type"] not in ("PASS", "SHOT"):
+        if move["type"] not in ("PASS", "SHOT", "STEAL", BALL_TO_SPACE):
+            return True
+        if move["type"] == "STEAL" and move.get("transfer_ball") is False:
             return True
         ball_id = assignments.get(move["order"])
         if ball_id is None:
@@ -6199,6 +8202,24 @@ class FloorballSketch:
             return move["points"]
         return [start, end]
 
+    def _steal_ball_preview_points(self, move):
+        source = next(
+            (
+                player for player in self.players
+                if player["id"] == move.get("target_player")
+            ),
+            None,
+        )
+        thief = next(
+            (player for player in self.players if player["id"] == move["player"]),
+            None,
+        )
+        if source is None or thief is None:
+            return move["points"]
+        start = self._preview_position(source, int(move["start_frame"]))
+        end = self._preview_position(thief, int(move["end_frame"]))
+        return [start, end] if start is not None and end is not None else move["points"]
+
     def _ball_move_assignments(self):
         owners = {
             ball["id"]: {
@@ -6224,18 +8245,48 @@ class FloorballSketch:
                 state["player"] = receiver
                 state["acquired"] = frame
                 state["index"] = order
-            if move["type"] not in ("PASS", "DRIBBLE", "SHOT"):
+            if move["type"] not in BALL_MOVE_TYPES:
                 continue
+            if move["type"] == "STEAL" and move.get("transfer_ball") is False:
+                continue
+            owner_player = (
+                move.get("target_player")
+                if move["type"] == "STEAL"
+                else move["player"]
+            )
+            requested_ball_id = (
+                move.get("ball_id")
+                if move["type"] in ("STEAL", BALL_TO_SPACE)
+                else None
+            )
             candidates = [
                 (state["acquired"], state["index"], ball_id)
                 for ball_id, state in owners.items()
-                if state["player"] == move["player"] and state["acquired"] <= start
+                if (
+                    move["type"] == BALL_TO_SPACE
+                    and (
+                        ball_id == requested_ball_id
+                        if requested_ball_id is not None
+                        else state["player"] == owner_player
+                    )
+                    or move["type"] != BALL_TO_SPACE
+                    and state["player"] == owner_player
+                    and (
+                        requested_ball_id is None
+                        or ball_id == requested_ball_id
+                    )
+                )
+                and state["acquired"] <= start
             ]
             if not candidates:
                 incoming_index = next(
                     (
                         index for index, transfer in enumerate(pending_transfers)
-                        if transfer[3] == move["player"]
+                        if transfer[3] == owner_player
+                        and (
+                            requested_ball_id is None
+                            or transfer[2] == requested_ball_id
+                        )
                     ),
                     None,
                 )
@@ -6251,19 +8302,29 @@ class FloorballSketch:
                 continue
             ball_id = max(candidates)[2]
             assignments[move["order"]] = ball_id
-            if move["type"] == "PASS" and move.get("receiver"):
+            if move["type"] == "PASS":
                 transfer_index += 1
                 pending_transfers.append((
                     self._ball_move_travel_end_frame(move),
                     int(move["order"]) * 10000 + transfer_index,
                     ball_id,
-                    move["receiver"],
+                    move.get("receiver"),
                 ))
+            elif move["type"] == "STEAL":
+                transfer_index += 1
+                pending_transfers.append((
+                    int(move["end_frame"]),
+                    int(move["order"]) * 10000 + transfer_index,
+                    ball_id,
+                    move["player"],
+                ))
+            elif move["type"] == BALL_TO_SPACE:
+                owners[ball_id]["player"] = None
             elif move["type"] == "SHOT":
                 owners[ball_id]["player"] = None
         return assignments
 
-    def _ball_positions_at_frame(self, frame, visible_only=False):
+    def _ball_positions_at_frame(self, frame, visible_only=False, ball_id=None):
         assignments = self._ball_move_assignments()
         moves = sorted(
             self._timed_moves(),
@@ -6272,12 +8333,18 @@ class FloorballSketch:
         initial_pass_order = self._initial_pass_order(moves)
         positions = []
         for ball in self.balls:
+            if ball_id is not None and ball["id"] != ball_id:
+                continue
             if visible_only and not ball.get("show_paths", True):
                 continue
             if frame < int(ball.get("start_frame", 1)):
                 continue
             owner = ball["player"]
-            position = None
+            position = (
+                tuple(ball["position"])
+                if owner is None and ball.get("position") is not None
+                else None
+            )
             for move in moves:
                 ball_start = self._ball_move_start_frame(move, initial_pass_order)
                 if assignments.get(move["order"]) != ball["id"] or frame < ball_start:
@@ -6300,8 +8367,15 @@ class FloorballSketch:
                         owner = None
                     else:
                         owner = move.get("receiver")
-                        position = None
+                        position = (
+                            None
+                            if owner
+                            else self._pass_preview_points(move)[-1]
+                        )
                 elif move["type"] == "SHOT":
+                    position = self._point_along_path(move["points"], factor)
+                    owner = None
+                elif move["type"] == BALL_TO_SPACE:
                     position = self._point_along_path(move["points"], factor)
                     owner = None
                 elif move["type"] == "DRIBBLE" and frame <= move["end_frame"]:
@@ -6311,6 +8385,38 @@ class FloorballSketch:
                     )
                     position = (position[0] + 0.012, position[1] + 0.012)
                     owner = move["player"]
+                elif move["type"] == "STEAL":
+                    if frame >= move["end_frame"]:
+                        owner = move["player"]
+                    else:
+                        thief = next(
+                            (item for item in self.players if item["id"] == move["player"]),
+                            None,
+                        )
+                        source = next(
+                            (
+                                item for item in self.players
+                                if item["id"] == move.get("target_player")
+                            ),
+                            None,
+                        )
+                        if thief is not None and source is not None:
+                            source_position = self._preview_position(source, ball_start)
+                            thief_position = self._preview_position(thief, frame)
+                            if source_position is not None and thief_position is not None:
+                                factor = min(
+                                    1.0,
+                                    max(0.0, (frame - ball_start) / max(1, duration)),
+                                )
+                                position = (
+                                    source_position[0]
+                                    + (thief_position[0] - source_position[0]) * factor
+                                    + 0.012,
+                                    source_position[1]
+                                    + (thief_position[1] - source_position[1]) * factor
+                                    + 0.012,
+                                )
+                                owner = None
             if position is None and owner:
                 player = next(
                     (item for item in self.players if item["id"] == owner),
@@ -6324,7 +8430,7 @@ class FloorballSketch:
                 positions.append(position)
         return positions
 
-    def _player_has_ball_at_frame(self, player_id, frame):
+    def _player_has_ball_at_frame(self, player_id, frame, ball_id=None):
         assignments = self._ball_move_assignments()
         moves = sorted(
             self._timed_moves(),
@@ -6332,6 +8438,8 @@ class FloorballSketch:
         )
         initial_pass_order = self._initial_pass_order(moves)
         for ball in self.balls:
+            if ball_id is not None and ball["id"] != ball_id:
+                continue
             if frame < int(ball.get("start_frame", 1)):
                 continue
             owner = ball["player"]
@@ -6349,6 +8457,10 @@ class FloorballSketch:
                     owner = None
                 elif move["type"] == "DRIBBLE" and frame <= move["end_frame"]:
                     owner = move["player"]
+                elif move["type"] == "STEAL" and frame >= move["end_frame"]:
+                    owner = move["player"]
+                elif move["type"] == BALL_TO_SPACE:
+                    owner = None
             if owner == player_id:
                 return True
         return False
@@ -6372,6 +8484,7 @@ class FloorballSketch:
             "start_frame": start_frame,
         })
         self.next_ball += 1
+        self._update_steal_ball_control()
         self.status_var.set(
             f"Assigned a ball to {player['id']} from frame {start_frame}."
         )
@@ -6405,17 +8518,12 @@ class FloorballSketch:
             return player["x"], player["y"]
         if frame <= keyframes[0]["frame"]:
             return keyframes[0]["x"], keyframes[0]["y"]
-        if frame >= keyframes[-1]["frame"]:
-            return keyframes[-1]["x"], keyframes[-1]["y"]
-        for before, after in zip(keyframes, keyframes[1:]):
-            if before["frame"] <= frame <= after["frame"]:
-                span = after["frame"] - before["frame"]
-                factor = (frame - before["frame"]) / span
-                return (
-                    before["x"] + (after["x"] - before["x"]) * factor,
-                    before["y"] + (after["y"] - before["y"]) * factor,
-                )
-        return keyframes[-1]["x"], keyframes[-1]["y"]
+        position = (keyframes[0]["x"], keyframes[0]["y"])
+        for keyframe in keyframes[1:]:
+            if frame < keyframe["frame"]:
+                break
+            position = (keyframe["x"], keyframe["y"])
+        return position
 
     @staticmethod
     def _point_line_distance(point, start, end):
@@ -6518,7 +8626,7 @@ class FloorballSketch:
     def _player_label(player):
         if player.get("numbered", True):
             return "GK" if player.get("role") == "goalkeeper" else player["id"]
-        return player.get("team", "")
+        return player["id"]
 
     @staticmethod
     def _player_text_color(player):
@@ -6668,6 +8776,8 @@ class FloorballSketch:
                 move["player"] = new_id
             if move.get("receiver") == old_id:
                 move["receiver"] = new_id
+            if move.get("target_player") == old_id:
+                move["target_player"] = new_id
         for ball in self.balls:
             if ball.get("player") == old_id:
                 ball["player"] = new_id
@@ -6801,7 +8911,8 @@ class FloorballSketch:
             )
 
     def _receiver_button_clicked(self, event):
-        if self.current_move_type.get() != "PASS":
+        move_type = self.current_move_type.get()
+        if move_type not in ("PASS", "STEAL"):
             return
         for item in reversed(self.receiver_buttons_canvas.find_overlapping(
             event.x, event.y, event.x, event.y
@@ -6813,9 +8924,13 @@ class FloorballSketch:
                 if receiver_id == self.selected_player:
                     self.status_var.set("Choose a receiver other than the passer.")
                     return
+                self.pass_to_area_selected = False
                 self.receiver_var.set(receiver_id)
                 self._draw_receiver_buttons()
-                self._create_pass_to_receiver(receiver_id)
+                if move_type == "PASS":
+                    self._create_pass_to_receiver(receiver_id)
+                else:
+                    self._update_action_guidance()
                 return
 
     def _create_pass_to_receiver(self, receiver_id):
@@ -6900,8 +9015,6 @@ class FloorballSketch:
             "path_style": "STRAIGHT",
             "player": passer["id"],
             "receiver": receiver_id,
-            "direct_pass": bool(self.direct_pass_var.get()),
-            "flip_pass": bool(self.flip_pass_var.get()),
             "speed": 1.0,
             "start_frame": start_frame,
             "end_frame": start_frame + duration_frames,
@@ -6930,17 +9043,20 @@ class FloorballSketch:
     def _set_move_type(self, move_type):
         if self.mode == "redraw":
             self._cancel_redraw()
+        if move_type != self.current_move_type.get():
+            self.receiver_var.set("—")
+        if move_type == "STEAL" and move_type != self.current_move_type.get():
+            self.steal_ball_var.set(STEAL_MOVEMENT_ONLY)
+        if move_type == BALL_TO_SPACE and move_type != self.current_move_type.get():
+            self.move_ball_var.set("")
         self.current_move_type.set(move_type)
         self._update_action_buttons()
         self.mode = "draw"
         self._update_mode_buttons()
         self._update_receiver_state()
         self._update_shot_outcome_state()
-        if hasattr(self, "direct_pass_check"):
-            self.direct_pass_check.configure(
-                state="normal" if move_type == "PASS" else "disabled"
-            )
         self._update_flip_pass_control()
+        self._update_ball_to_space_control()
         self._update_action_guidance()
 
     def _selected_flip_pass_moves(self):
@@ -6984,6 +9100,8 @@ class FloorballSketch:
         )
 
     def _cancel_redraw(self, _event=None):
+        if _event is not None and self._text_input_has_focus():
+            return None
         if self.mode != "redraw":
             return None
         self.current_stroke = []
@@ -7003,21 +9121,53 @@ class FloorballSketch:
 
     def _update_action_guidance(self):
         action = self.current_move_type.get()
-        if not self.players:
-            self.status_var.set(f"{action.title()}: add a player first, then select who performs the action.")
-        elif not self.selected_player:
-            self.status_var.set(f"{action.title()}: select the player who performs this action.")
-        elif action == "PASS" and self.receiver_var.get() == "—":
-            self.status_var.set(f"Pass by {self.selected_player}: choose a receiver, then draw from the passer.")
-        elif action == "PASS":
-            if self.receiver_var.get() == "—":
+        if action == BALL_TO_SPACE:
+            has_ball = bool(self.balls) or any(
+                item.get("type") == "BALL" for item in self.equipment
+            )
+            if not has_ball:
                 self.status_var.set(
-                    f"Pass by {self.selected_player}: click a receiver icon to create the pass."
+                    "Move ball to space: place a Ball, then click and drag it "
+                    "to its destination."
+                )
+            elif self.move_ball_var.get():
+                self.status_var.set(
+                    f"Move {self.move_ball_var.get()}: click the ball in the "
+                    "sketch or choose it below, then draw its path."
                 )
             else:
                 self.status_var.set(
-                    f"Pass by {self.selected_player} to {self.receiver_var.get()}: "
-                    "click a receiver icon to create the pass."
+                    "Move ball to space: click a ball in the sketch or choose "
+                    "one below, then draw its path to the destination."
+                )
+        elif not self.players:
+            self.status_var.set(f"{action.title()}: add a player first, then select who performs the action.")
+        elif not self.selected_player:
+            self.status_var.set(f"{action.title()}: select the player who performs this action.")
+        elif action == "STEAL" and self.receiver_var.get() == "—":
+            self.status_var.set(
+                f"Take ball by {self.selected_player}: choose the player with the ball, "
+                "choose a ball to transfer or Movement only, then draw the route."
+            )
+        elif action == "STEAL":
+            self.status_var.set(
+                f"Take the ball from {self.receiver_var.get()} with {self.selected_player}: "
+                "choose a ball to transfer or Movement only, then draw the route."
+            )
+        elif action == "PASS":
+            if self.receiver_var.get() == "—":
+                if self.pass_to_area_selected:
+                    self.status_var.set(
+                        f"Pass by {self.selected_player} to an area: draw the route."
+                    )
+                else:
+                    self.status_var.set(
+                        f"Pass by {self.selected_player}: click a receiver for a player pass, "
+                        "or choose Pass to area and draw the route."
+                    )
+            else:
+                self.status_var.set(
+                    f"Pass by {self.selected_player} to {self.receiver_var.get()}."
                 )
         elif action == "SHOT":
             start = self._previous_move_for_player(self.selected_player)
@@ -7043,11 +9193,75 @@ class FloorballSketch:
             self.status_var.set(f"{labels.get(action, action)} by {self.selected_player}: {prompt} and draw the path.")
 
     def _update_receiver_state(self):
-        if self.current_move_type.get() == "PASS":
+        move_type = self.current_move_type.get()
+        if hasattr(self, "pass_to_area_button"):
+            self.pass_to_area_button.configure(
+                state="normal" if move_type == "PASS" else "disabled"
+            )
+        if move_type in ("PASS", "STEAL"):
+            if hasattr(self, "receiver_heading"):
+                self.receiver_heading.configure(
+                    text=(
+                        "Receiver (click to pass)"
+                        if move_type == "PASS"
+                        else "Ball carrier (click to steal from)"
+                    )
+                )
             self._draw_receiver_buttons()
         else:
             self.receiver_var.set("—")
+            self.pass_to_area_selected = False
+            if hasattr(self, "receiver_heading"):
+                self.receiver_heading.configure(text="Receiver (click to pass)")
             self._draw_receiver_buttons()
+        self._update_steal_ball_control()
+        self._update_ball_to_space_control()
+
+    def _select_pass_to_area(self):
+        if self.current_move_type.get() != "PASS":
+            return
+        self.pass_to_area_selected = True
+        self.receiver_var.set("—")
+        self._draw_receiver_buttons()
+        self._update_action_guidance()
+
+    def _update_steal_ball_control(self):
+        combo = getattr(self, "steal_ball_combo", None)
+        if combo is None:
+            return
+        values = [STEAL_MOVEMENT_ONLY]
+        values.extend(
+            ball["id"]
+            for ball in self.balls
+            if isinstance(ball.get("id"), str)
+        )
+        combo.configure(
+            values=tuple(values),
+            state="readonly" if self.current_move_type.get() == "STEAL" else "disabled",
+        )
+        if self.steal_ball_var.get() not in values:
+            self.steal_ball_var.set(STEAL_MOVEMENT_ONLY)
+
+    def _update_ball_to_space_control(self):
+        combo = getattr(self, "move_ball_combo", None)
+        if combo is None:
+            return
+        values = [""] + [
+            ball["id"]
+            for ball in self.balls
+            if isinstance(ball.get("id"), str)
+        ]
+        combo.configure(
+            values=tuple(values),
+            state=(
+                "readonly"
+                if self.current_move_type.get() == BALL_TO_SPACE
+                and len(values) > 1
+                else "disabled"
+            ),
+        )
+        if self.move_ball_var.get() not in values:
+            self.move_ball_var.set("")
 
     def _update_shot_outcome_state(self):
         self.shot_outcome_combo.configure(
@@ -7124,6 +9338,19 @@ class FloorballSketch:
             radius = (14 if item["type"] == "BALL_PILE" else 11) * scale
             if (ix - x) ** 2 + (iy - y) ** 2 <= radius ** 2:
                 return item
+        return None
+
+    def _hit_movable_ball(self, x, y):
+        frame = self._current_frame()
+        radius_squared = (10 * self._canvas_scale_factor()) ** 2
+        for ball in reversed(self.balls):
+            for position in self._ball_positions_at_frame(
+                frame,
+                ball_id=ball["id"],
+            ):
+                bx, by = self._to_canvas(position)
+                if (bx - x) ** 2 + (by - y) ** 2 <= radius_squared:
+                    return ball
         return None
 
     def _movement_start_position(self, player):
@@ -7226,6 +9453,11 @@ class FloorballSketch:
     def _mouse_down(self, event):
         left, top, right, bottom = self._zoomed_canvas_rect()
         if not (left <= event.x <= right and top <= event.y <= bottom):
+            return
+        if self.mode == "place_cone_line":
+            self._cone_line_drag_start = (event.x, event.y)
+            self._cone_line_drag_current = (event.x, event.y)
+            self._draw()
             return
         if self.mode.startswith("add_equipment_"):
             self._record_undo()
@@ -7422,8 +9654,102 @@ class FloorballSketch:
             self._draw()
             return
         if self.mode == "draw":
-            if self.current_move_type.get() == "PASS" and self.receiver_var.get() == "—":
-                self.status_var.set("Choose a receiver for the pass before drawing its path.")
+            if self.current_move_type.get() == BALL_TO_SPACE:
+                ball = self._hit_movable_ball(event.x, event.y)
+                selection_click = ball is not None
+                equipment_ball = None
+                new_ball_number = None
+                if ball is None:
+                    equipment = self._hit_equipment(event.x, event.y)
+                    if equipment is not None and equipment["type"] == "BALL":
+                        equipment_ball = equipment
+                        selection_click = True
+                        existing_ids = {item["id"] for item in self.balls}
+                        new_ball_number = int(getattr(self, "next_ball", 1))
+                        while f"Ball{new_ball_number}" in existing_ids:
+                            new_ball_number += 1
+                        ball = {
+                            "id": f"Ball{new_ball_number}",
+                            "player": None,
+                            "start_frame": 1,
+                            "position": (equipment["x"], equipment["y"]),
+                        }
+                if ball is None:
+                    ball_id = self.move_ball_var.get()
+                    ball = next(
+                        (item for item in self.balls if item["id"] == ball_id),
+                        None,
+                    )
+                if ball is None:
+                    self.status_var.set(
+                        "Click a ball in the sketch, or choose one in the "
+                        "Actions menu before drawing its path."
+                    )
+                    return
+                ball_id = ball["id"]
+                if equipment_ball is None:
+                    self.move_ball_var.set(ball_id)
+                order = self._prepare_new_move_order()
+                start_at_playhead = bool(
+                    getattr(self, "start_move_at_playhead_var", None)
+                    and self.start_move_at_playhead_var.get()
+                )
+                start_frame = self._new_action_start_frame(
+                    order,
+                    ball.get("player"),
+                    BALL_TO_SPACE,
+                )
+                if not start_at_playhead:
+                    start_frame = max(
+                        start_frame,
+                        int(ball.get("start_frame", 1)),
+                    )
+                ball_positions = (
+                    [tuple(ball["position"])]
+                    if equipment_ball is not None
+                    else self._ball_positions_at_frame(
+                        start_frame,
+                        ball_id=ball_id,
+                    )
+                )
+                if not ball_positions:
+                    self.status_var.set(
+                        f"{ball_id} is not available at frame {start_frame}."
+                    )
+                    return
+                start_position = ball_positions[0]
+                self._ball_to_space_pending = {
+                    "order": order,
+                    "ball_id": ball_id,
+                    "player": ball["player"],
+                    "start_frame": start_frame,
+                    "start_position": start_position,
+                    "start_at_playhead": start_at_playhead,
+                    "equipment_id": (
+                        equipment_ball["id"]
+                        if equipment_ball is not None
+                        else None
+                    ),
+                    "new_ball_number": new_ball_number,
+                    "click_start": (event.x, event.y),
+                    "selection_click": selection_click,
+                }
+                self.current_stroke = [start_position]
+                self._draw()
+                return
+            if (
+                self.current_move_type.get() == "PASS"
+                and self.receiver_var.get() == "—"
+                and not self.pass_to_area_selected
+            ):
+                self.status_var.set(
+                    "Choose a receiver or select Pass to area before drawing a pass."
+                )
+                return
+            if self.current_move_type.get() == "STEAL" and self.receiver_var.get() == "—":
+                self.status_var.set(
+                    "Choose the player who has the ball before drawing the steal."
+                )
                 return
             self._prepare_new_move_order()
             player = next(
@@ -7460,6 +9786,13 @@ class FloorballSketch:
         self._draw()
 
     def _mouse_drag(self, event):
+        if (
+            self.mode == "place_cone_line"
+            and getattr(self, "_cone_line_drag_start", None) is not None
+        ):
+            self._cone_line_drag_current = (event.x, event.y)
+            self._draw()
+            return
         if self._placing_player is not None and self._placement_start is not None:
             dx = event.x - self._placement_start[0]
             dy = self._placement_start[1] - event.y
@@ -7516,6 +9849,39 @@ class FloorballSketch:
                 self._draw()
 
     def _mouse_up(self, event):
+        if (
+            self.mode == "place_cone_line"
+            and getattr(self, "_cone_line_drag_start", None) is not None
+        ):
+            start = self._to_norm(*self._cone_line_drag_start)
+            pointer = self._to_norm(event.x, event.y)
+            positions = cone_line_positions(
+                start,
+                pointer,
+                self._cone_line_span_fraction,
+                self._cone_line_count,
+            )
+            self._cone_line_drag_start = None
+            self._cone_line_drag_current = None
+            if positions:
+                self._record_undo()
+                for x, y in positions:
+                    self.equipment.append({
+                        "id": f"E{self.next_equipment}",
+                        "type": "CONE",
+                        "x": x,
+                        "y": y,
+                    })
+                    self.next_equipment += 1
+                self.mode = "select"
+                self._update_mode_buttons()
+                self.status_var.set(f"Placed {len(positions)} cones in a straight line.")
+            else:
+                self.status_var.set(
+                    "Drag farther horizontally or vertically to place the cone line."
+                )
+            self._draw()
+            return
         if self._placing_player is not None and self._placement_start is not None:
             dx = event.x - self._placement_start[0]
             dy = self._placement_start[1] - event.y
@@ -7552,14 +9918,54 @@ class FloorballSketch:
         if not self.current_stroke:
             return
         end = self._to_norm(event.x, event.y)
+        if self.current_move_type.get() == BALL_TO_SPACE:
+            if len(self.current_stroke) == 1:
+                pending = getattr(self, "_ball_to_space_pending", None) or {}
+                click_start = pending.get("click_start")
+                selection_click = pending.get("selection_click", False)
+                moved_from_click = (
+                    click_start is not None
+                    and (
+                        (event.x - click_start[0]) ** 2
+                        + (event.y - click_start[1]) ** 2
+                        > (6 * self._canvas_scale_factor()) ** 2
+                    )
+                )
+                if not selection_click or moved_from_click:
+                    self.current_stroke.append(end)
+            elif (
+                (end[0] - self.current_stroke[-1][0]) ** 2
+                + (end[1] - self.current_stroke[-1][1]) ** 2
+                > 0.000001
+            ):
+                self.current_stroke.append(end)
+            self._finish_ball_to_space()
+            return
         if len(self.current_stroke) == 1 or (
             (end[0] - self.current_stroke[-1][0]) ** 2 + (end[1] - self.current_stroke[-1][1]) ** 2 > 0.000001
         ):
             self.current_stroke.append(end)
         if len(self.current_stroke) >= 2:
-            self._record_undo()
             move_type = self.current_move_type.get()
             order = int(self.order_var.get())
+            steal_ball_choice = (
+                self.steal_ball_var.get()
+                if move_type == "STEAL"
+                and hasattr(self, "steal_ball_var")
+                else STEAL_MOVEMENT_ONLY
+            )
+            transfer_steal_ball = (
+                move_type == "STEAL"
+                and steal_ball_choice != STEAL_MOVEMENT_ONLY
+            )
+            selected_steal_ball_id = (
+                steal_ball_choice if transfer_steal_ball else None
+            )
+            target_player_id = (
+                self.receiver_var.get()
+                if move_type == "STEAL" and self.receiver_var.get() != "—"
+                else None
+            )
             formatted_path = self._format_path(
                 self.current_stroke,
                 straight=move_type in ("PASS", "SHOT"),
@@ -7578,6 +9984,20 @@ class FloorballSketch:
             start_frame = self._new_action_start_frame(
                 order, self.selected_player, move_type
             )
+            if move_type == "STEAL" and (
+                target_player_id is None
+                or target_player_id == self.selected_player
+                or not any(
+                    player["id"] == target_player_id
+                    for player in self.players
+                )
+            ):
+                self.status_var.set(
+                    "Choose another existing player to steal the ball from."
+                )
+                self.current_stroke = []
+                self._draw()
+                return
             if not start_at_playhead:
                 start_frame = self._overlapped_action_start_frame(
                     self.selected_player,
@@ -7590,6 +10010,20 @@ class FloorballSketch:
                 self._align_incoming_pass_to_frame(
                     self.selected_player, order, start_frame
                 )
+            if transfer_steal_ball and not self._player_has_ball_at_frame(
+                target_player_id,
+                start_frame,
+                ball_id=selected_steal_ball_id,
+            ):
+                self.status_var.set(
+                    f"{selected_steal_ball_id} is not held by {target_player_id} "
+                    f"at frame {start_frame}. Choose another ball or select "
+                    f"{STEAL_MOVEMENT_ONLY.lower()}."
+                )
+                self.current_stroke = []
+                self._draw()
+                return
+            self._record_undo()
             self.moves.append({
                 "order": order,
                 "type": move_type,
@@ -7597,12 +10031,16 @@ class FloorballSketch:
                 "player": self.selected_player,
                 "receiver": receiver,
                 **(
-                    {"direct_pass": bool(self.direct_pass_var.get())}
-                    if move_type == "PASS" else {}
+                    {"target_player": target_player_id}
+                    if move_type == "STEAL" else {}
                 ),
                 **(
-                    {"flip_pass": bool(self.flip_pass_var.get())}
-                    if move_type == "PASS" else {}
+                    {"transfer_ball": transfer_steal_ball}
+                    if move_type == "STEAL" else {}
+                ),
+                **(
+                    {"ball_id": selected_steal_ball_id}
+                    if transfer_steal_ball else {}
                 ),
                 "speed": speed,
                 **(
@@ -7621,12 +10059,27 @@ class FloorballSketch:
             self.timeline_speed_var.set(speed)
             self.order_var.set(int(self.order_var.get()) + 1)
             duration_seconds = duration_frames / FRAME_RATE
-            ball_moves = ("PASS", "DRIBBLE", "SHOT")
-            if (
+            ball_moves = BALL_MOVE_TYPES
+            if move_type == "STEAL" and not transfer_steal_ball:
+                self.status_var.set(
+                    f"Added STEAL from {target_player_id} by "
+                    f"{self.selected_player} #{self.moves[-1]['order']} "
+                    f"({duration_frames} frames, {duration_seconds:.1f} s); "
+                    "movement only, no ball transferred."
+                )
+            elif (
                 move_type in ball_moves
                 and self.moves[-1]["order"] not in self._ball_move_assignments()
             ):
-                if move_type == "DRIBBLE":
+                if move_type == "STEAL":
+                    self.status_var.set(
+                        f"Added STEAL from {target_player_id} by "
+                        f"{self.selected_player} #{self.moves[-1]['order']} "
+                        f"({duration_frames} frames, {duration_seconds:.1f} s); "
+                        f"no ball is assigned to {target_player_id} at frame "
+                        f"{start_frame}, so only the player movement will animate."
+                    )
+                elif move_type == "DRIBBLE":
                     messagebox.showwarning(
                         APP_TITLE,
                         f"{self.selected_player} is dribbling without an assigned ball. "
@@ -7634,18 +10087,153 @@ class FloorballSketch:
                     )
                 elif move_type == "PASS":
                     self._warn_if_pass_without_ball(self.moves[-1])
-                self.status_var.set(
-                    f"Added {move_type} without a ball for {self.selected_player}; "
-                    "assign a ball before the movement to animate it."
-                )
+                if move_type != "STEAL":
+                    self.status_var.set(
+                        f"Added {move_type} without a ball for {self.selected_player}; "
+                        "assign a ball before the movement to animate it."
+                    )
             else:
                 self.status_var.set(
-                    f"Added {move_type} {self.moves[-1]['order']} for {self.selected_player} "
+                    (
+                        f"Added STEAL from {target_player_id} by {self.selected_player} "
+                        f"#{self.moves[-1]['order']}"
+                        if move_type == "STEAL"
+                        else f"Added {move_type} {self.moves[-1]['order']} for {self.selected_player} "
+                    )
+                    +
                     f"({duration_frames} frames, {duration_seconds:.1f} s)."
                 )
         self.current_stroke = []
         self._draw()
         self._draw_timeline()
+
+    def _finish_ball_to_space(self):
+        pending = getattr(self, "_ball_to_space_pending", None)
+        stroke = self.current_stroke
+        self._ball_to_space_pending = None
+        self.current_stroke = []
+        if pending is None:
+            self.status_var.set(
+                "Click a ball in the sketch, then draw its path to a destination."
+            )
+            self._draw()
+            return
+        if len(stroke) < 2:
+            if pending.get("equipment_id") is not None:
+                if self._promote_equipment_ball(pending, record_undo=True):
+                    self.status_var.set(
+                        f"{pending['ball_id']} selected. Draw its path to the destination."
+                    )
+                    self._draw_timeline()
+            else:
+                self.status_var.set(
+                    f"{pending['ball_id']} selected. Draw its path to the destination."
+                )
+            self._draw()
+            return
+
+        points = self._format_path(stroke, straight=False)
+        points[0] = pending["start_position"]
+        if sum(
+            math.hypot(
+                (end[0] - start[0]) * RINK_WIDTH_M,
+                (end[1] - start[1]) * RINK_HEIGHT_M,
+            )
+            for start, end in zip(points, points[1:])
+        ) < 0.01:
+            self.status_var.set("Choose a destination different from the ball's current position.")
+            self._draw()
+            return
+
+        speed = 1.0
+        duration_frames = self._movement_duration_frames(
+            points,
+            BALL_TO_SPACE,
+            speed,
+        )
+        move = {
+            "order": pending["order"],
+            "type": BALL_TO_SPACE,
+            "path_style": self.path_style.get().upper(),
+            "player": pending["player"],
+            "ball_id": pending["ball_id"],
+            "speed": speed,
+            "start_frame": pending["start_frame"],
+            "end_frame": pending["start_frame"] + duration_frames,
+            "points": points,
+            **(
+                {"start_at_playhead": True}
+                if pending["start_at_playhead"]
+                else {}
+            ),
+        }
+        equipment_id = pending.get("equipment_id")
+        if equipment_id is not None:
+            equipment = next(
+                (
+                    item for item in self.equipment
+                    if item.get("id") == equipment_id
+                    and item.get("type") == "BALL"
+                ),
+                None,
+            )
+            if equipment is None:
+                self.status_var.set(
+                    "The selected sketch ball is no longer available."
+                )
+                self._draw()
+                return
+        self._record_undo()
+        if equipment_id is not None:
+            if not self._promote_equipment_ball(pending, record_undo=False):
+                self._draw()
+                return
+        self.moves.append(move)
+        self.selected_timeline_move = move
+        self.selected_timeline_moves = [move]
+        self.timeline_speed_var.set(speed)
+        self.order_var.set(int(self.order_var.get()) + 1)
+        self._update_ball_to_space_control()
+        self.status_var.set(
+            f"Added Move ball to space for {pending['ball_id']} "
+            f"#{move['order']} ({duration_frames} frames, "
+            f"{duration_frames / FRAME_RATE:.1f} s)."
+        )
+        self._draw()
+        self._draw_timeline()
+
+    def _promote_equipment_ball(self, pending, record_undo):
+        equipment = next(
+            (
+                item for item in self.equipment
+                if item.get("id") == pending.get("equipment_id")
+                and item.get("type") == "BALL"
+            ),
+            None,
+        )
+        if equipment is None or any(
+            ball["id"] == pending["ball_id"] for ball in self.balls
+        ):
+            self.status_var.set(
+                "The selected sketch ball is no longer available."
+            )
+            return False
+        if record_undo:
+            self._record_undo()
+        self.equipment.remove(equipment)
+        self.balls.append({
+            "id": pending["ball_id"],
+            "player": None,
+            "start_frame": 1,
+            "position": list(pending["start_position"]),
+        })
+        self.next_ball = max(
+            int(getattr(self, "next_ball", 1)),
+            int(pending["new_ball_number"]) + 1,
+        )
+        self.move_ball_var.set(pending["ball_id"])
+        self._update_ball_to_space_control()
+        return True
 
     def _finish_rotation(self, event):
         stroke = self.current_stroke
@@ -7938,6 +10526,12 @@ class FloorballSketch:
         else:
             self._delete_move()
 
+    def _delete_shortcut(self, event=None):
+        if event is not None and self._text_input_has_focus():
+            return "break"
+        self._delete_selected_or_last_move()
+        return "break"
+
     def _delete_selected_player(self):
         player_id = self.selected_player
         player = next(
@@ -7952,7 +10546,9 @@ class FloorballSketch:
         self.players = [item for item in self.players if item["id"] != player_id]
         self.moves = [
             move for move in self.moves
-            if move.get("player") != player_id and move.get("receiver") != player_id
+            if move.get("player") != player_id
+            and move.get("receiver") != player_id
+            and move.get("target_player") != player_id
         ]
         self.balls = [ball for ball in self.balls if ball.get("player") != player_id]
         self.selected_player = None
@@ -7994,6 +10590,8 @@ class FloorballSketch:
         self.status_var.set(f"Exported sketch to {path}")
 
     def _save_exercise(self):
+        if getattr(self, "_firestore_exercise_saving", False):
+            return
         if not self.players and not self.queues:
             messagebox.showwarning(APP_TITLE, "Place at least one player or queue before saving.")
             return
@@ -8009,30 +10607,276 @@ class FloorballSketch:
             messagebox.showwarning(APP_TITLE, "Enter an exercise name before saving.")
             return
         self.exercise_name_var.set(exercise_name)
-        file_stem = "".join(
-            character if character.isalnum() or character in " _-" else "_"
-            for character in exercise_name
-        ).strip(" _-")
-        file_stem = file_stem or "Floorball exercise"
-        if file_stem.upper() in {
-            "CON", "PRN", "AUX", "NUL",
-            *(f"COM{number}" for number in range(1, 10)),
-            *(f"LPT{number}" for number in range(1, 10)),
-        }:
-            file_stem += "_exercise"
-        try:
-            EXERCISE_JSON_DIR.mkdir(parents=True, exist_ok=True)
-            path = EXERCISE_JSON_DIR / f"{file_stem}.json"
-            if path.exists() and not messagebox.askyesno(
-                APP_TITLE,
-                f"'{path.name}' already exists. Replace it?",
-            ):
+        exercise = deepcopy(self._exercise_data())
+        self._firestore_exercise_saving = True
+        self.status_var.set("Saving exercise to Firestore...")
+
+        def save():
+            try:
+                from firestore_exercise_store import save_exercise
+
+                saved_document_id = save_exercise(
+                    exercise,
+                    FIREBASE_SERVICE_ACCOUNT_PATH,
+                    FIREBASE_STORAGE_BUCKET,
+                )
+            except Exception as error:
+                self.root.after(
+                    0,
+                    self._firestore_exercise_save_failed,
+                    str(error),
+                )
                 return
-            self._write_exercise(path)
-        except OSError as error:
-            messagebox.showerror(APP_TITLE, f"Could not save the exercise:\n{error}")
+            self.root.after(
+                0,
+                self._firestore_exercise_save_succeeded,
+                saved_document_id,
+                exercise,
+            )
+
+        threading.Thread(target=save, daemon=True).start()
+
+    def _firestore_exercise_save_succeeded(self, document_id, exercise=None):
+        self._firestore_exercise_saving = False
+        self.firestore_exercise_id_var.set(document_id)
+        self._loaded_exercise_json_path = None
+        self._latest_render_firestore_id = document_id
+        if exercise is not None:
+            saved_exercise = deepcopy(exercise)
+            saved_exercise["firestore_exercise_id"] = document_id
+            self._update_firestore_exercise_cache(document_id, saved_exercise)
+        self._update_firebase_upload_menu_state()
+        self.status_var.set(f"Saved exercise to Firestore ({document_id}).")
+
+    def _firestore_exercise_save_failed(self, error):
+        self._firestore_exercise_saving = False
+        self.status_var.set("Could not save exercise to Firestore.")
+        messagebox.showerror(APP_TITLE, f"Could not save exercise to Firestore:\n{error}")
+
+    def _populate_firestore_exercises_menu(self, menu, deleting=False):
+        if getattr(self, "_firestore_exercises_loading", False):
+            menu.delete(0, "end")
+            menu.add_command(label="Loading Firestore exercises...", state="disabled")
             return
-        self.status_var.set(f"Saved exercise to {path}")
+        exercises = getattr(self, "_firestore_exercises_cache", None)
+        error = getattr(self, "_firestore_exercises_cache_error", None)
+        if exercises is None and error is None:
+            menu.delete(0, "end")
+            menu.add_command(label="Loading Firestore exercises...", state="disabled")
+            self._start_firestore_exercises_load()
+            return
+        self._firestore_exercises_menu_loaded(
+            menu,
+            deleting,
+            exercises,
+            error,
+        )
+
+    def _start_firestore_exercises_load(self):
+        if (
+            getattr(self, "_firestore_exercises_loading", False)
+            or getattr(self, "_firestore_exercises_cache", None) is not None
+        ):
+            return
+        self._firestore_exercises_loading = True
+        self._firestore_exercises_cache_error = None
+
+        for menu in (
+            getattr(self, "firestore_exercises_menu", None),
+            getattr(self, "delete_firestore_exercises_menu", None),
+        ):
+            if menu is not None:
+                menu.delete(0, "end")
+                menu.add_command(
+                    label="Loading Firestore exercises...",
+                    state="disabled",
+                )
+
+        def fetch():
+            try:
+                from firestore_exercise_store import list_exercises
+
+                exercises = list_exercises(
+                    FIREBASE_SERVICE_ACCOUNT_PATH,
+                    FIREBASE_STORAGE_BUCKET,
+                )
+            except Exception as error:
+                self._schedule_update_callback(
+                    self._firestore_exercises_loaded,
+                    None,
+                    str(error),
+                )
+                return
+            self._schedule_update_callback(
+                self._firestore_exercises_loaded,
+                exercises,
+                None,
+            )
+
+        threading.Thread(target=fetch, daemon=True).start()
+
+    def _firestore_exercises_loaded(self, exercises, error):
+        self._firestore_exercises_loading = False
+        if error is not None:
+            self._firestore_exercises_cache_error = error
+            self.status_var.set(f"Could not load Firestore exercises: {error}")
+        else:
+            exercises_by_id = {
+                document_id: deepcopy(exercise)
+                for document_id, exercise in exercises
+            }
+            for document_id, exercise in getattr(
+                self,
+                "_firestore_exercises_pending_changes",
+                {},
+            ).items():
+                if exercise is None:
+                    exercises_by_id.pop(document_id, None)
+                else:
+                    exercises_by_id[document_id] = deepcopy(exercise)
+            self._firestore_exercises_cache = self._sort_firestore_exercises(
+                list(exercises_by_id.items())
+            )
+            self._firestore_exercises_pending_changes.clear()
+            self._firestore_exercises_cache_error = None
+            self.status_var.set(
+                f"Loaded {len(self._firestore_exercises_cache)} saved "
+                "exercise(s) from Firestore."
+            )
+
+        for menu, deleting in (
+            (getattr(self, "firestore_exercises_menu", None), False),
+            (getattr(self, "delete_firestore_exercises_menu", None), True),
+        ):
+            if menu is not None:
+                self._populate_firestore_exercises_menu(menu, deleting=deleting)
+
+    @staticmethod
+    def _sort_firestore_exercises(exercises):
+        return sorted(
+            exercises,
+            key=lambda item: (
+                str(item[1].get("exercise_name", "")).casefold(),
+                item[0].casefold(),
+            ),
+        )
+
+    def _update_firestore_exercise_cache(self, document_id, exercise):
+        cached_exercises = getattr(self, "_firestore_exercises_cache", None)
+        if cached_exercises is None:
+            pending_changes = getattr(
+                self,
+                "_firestore_exercises_pending_changes",
+                {},
+            )
+            pending_changes[document_id] = (
+                deepcopy(exercise) if exercise is not None else None
+            )
+            self._firestore_exercises_pending_changes = pending_changes
+            return
+
+        exercises_by_id = {
+            cached_id: deepcopy(cached_exercise)
+            for cached_id, cached_exercise in cached_exercises
+        }
+        if exercise is None:
+            exercises_by_id.pop(document_id, None)
+        else:
+            exercises_by_id[document_id] = deepcopy(exercise)
+        self._firestore_exercises_cache = self._sort_firestore_exercises(
+            list(exercises_by_id.items())
+        )
+
+    def _retry_firestore_exercises_load(self):
+        self._firestore_exercises_cache_error = None
+        self._start_firestore_exercises_load()
+
+    def _firestore_exercises_menu_loaded(
+        self,
+        menu,
+        deleting,
+        exercises,
+        error,
+    ):
+        menu.delete(0, "end")
+        if error is not None:
+            menu.add_command(label="Could not load Firestore exercises", state="disabled")
+            menu.add_command(
+                label="Retry loading from Firestore",
+                command=self._retry_firestore_exercises_load,
+            )
+            return
+        if not exercises:
+            menu.add_command(label="No Firestore exercises saved", state="disabled")
+            return
+
+        for document_id, exercise in exercises:
+            exercise_name = str(exercise.get("exercise_name") or "Unnamed exercise")
+            label = exercise_name
+            if deleting:
+                menu.add_command(
+                    label=label,
+                    command=lambda selected_id=document_id, selected_name=exercise_name:
+                    self._delete_firestore_exercise(selected_id, selected_name),
+                )
+            else:
+                menu.add_command(
+                    label=label,
+                    command=lambda selected_exercise=deepcopy(exercise), selected_label=label:
+                    self._load_exercise(
+                        exercise_data=selected_exercise,
+                        source_label=selected_label,
+                    ),
+                )
+
+    def _delete_firestore_exercise(self, document_id, exercise_name):
+        if not messagebox.askyesno(
+            APP_TITLE,
+            f"Delete the Firestore exercise '{exercise_name}'? This cannot be undone.",
+        ):
+            return
+
+        self.status_var.set(f"Deleting Firestore exercise '{exercise_name}'...")
+
+        def delete():
+            try:
+                from firestore_exercise_store import delete_exercise
+
+                delete_exercise(
+                    document_id,
+                    FIREBASE_SERVICE_ACCOUNT_PATH,
+                    FIREBASE_STORAGE_BUCKET,
+                )
+            except Exception as error:
+                self.root.after(
+                    0,
+                    self._firestore_exercise_delete_failed,
+                    str(error),
+                )
+                return
+            self.root.after(
+                0,
+                self._firestore_exercise_delete_succeeded,
+                document_id,
+                exercise_name,
+            )
+
+        threading.Thread(target=delete, daemon=True).start()
+
+    def _firestore_exercise_delete_succeeded(self, document_id, exercise_name):
+        self._update_firestore_exercise_cache(document_id, None)
+        if self.firestore_exercise_id_var.get() == document_id:
+            self.firestore_exercise_id_var.set("")
+            self._latest_render_firestore_id = ""
+            self._update_firebase_upload_menu_state()
+        self.status_var.set(f"Deleted Firestore exercise '{exercise_name}'.")
+
+    def _firestore_exercise_delete_failed(self, error):
+        self.status_var.set("Could not delete Firestore exercise.")
+        messagebox.showerror(
+            APP_TITLE,
+            f"Could not delete exercise from Firestore:\n{error}",
+        )
 
     def _delete_exercise(self, selected_path):
         path = Path(selected_path)
@@ -8055,6 +10899,7 @@ class FloorballSketch:
         self.status_var.set(f"Deleted exercise '{path.stem}'.")
 
     def _exercise_data(self):
+        self._sync_voice_audio_text_source()
         movements = []
         ball_assignments = self._ball_move_assignments()
         for move in sorted(self._timed_moves(), key=lambda item: item["order"]):
@@ -8062,14 +10907,39 @@ class FloorballSketch:
             exported_move.pop("ball_id", None)
             if move["order"] in ball_assignments:
                 exported_move["ball_id"] = ball_assignments[move["order"]]
+            elif (
+                move.get("type") in ("STEAL", BALL_TO_SPACE)
+                and (
+                    move.get("type") == BALL_TO_SPACE
+                    or move.get("transfer_ball") is True
+                )
+                and isinstance(move.get("ball_id"), str)
+            ):
+                exported_move["ball_id"] = move["ball_id"]
             movements.append(exported_move)
         return {
             "format": "floorball-exercise",
             "version": TIMELINE_SCALE_VERSION,
             "fps": FRAME_RATE,
             "exercise_name": self.exercise_name_var.get().strip() or "Floorball exercise",
+            "exercise_name_swedish": self.exercise_name_swedish_var.get().strip(),
+            "exercise_name_english": self.exercise_name_english_var.get().strip(),
+            "exercise_completed": getattr(self, "exercise_completed", False),
+            "firestore_exercise_id": self.firestore_exercise_id_var.get().strip(),
+            "video_path_swedish": _portable_video_path(
+                getattr(self, "exercise_video_paths", {}).get("swedish", "")
+            ),
+            "video_path_english": _portable_video_path(
+                getattr(self, "exercise_video_paths", {}).get("english", "")
+            ),
             "goal_placement": GOAL_PLACEMENT_LABELS[self.goal_placement_var.get()],
-            "voice_audio": self.voice_audio_var.get(),
+            "voice_audio": _portable_audio_path(self.voice_audio_var.get()),
+            "voice_audio_swedish": _portable_audio_path(
+                self.voice_audio_swedish_var.get()
+            ),
+            "voice_audio_english": _portable_audio_path(
+                self.voice_audio_english_var.get()
+            ),
             "voice_intro": self.voice_intro_var.get(),
             "voice_audio_text_source": self.voice_audio_text_source,
             "voice_audio_text_english": self.voice_audio_text_english,
@@ -8115,24 +10985,31 @@ class FloorballSketch:
         with open(path, "w", encoding="utf-8") as exercise_file:
             json.dump(exercise, exercise_file, ensure_ascii=False, indent=2)
 
-    def _load_exercise(self, selected_path=None):
-        if selected_path is None:
-            initial_directory = (
-                EXERCISE_JSON_DIR
-                if EXERCISE_JSON_DIR.is_dir()
-                else Path(__file__).parent
-            )
-            selected_path = filedialog.askopenfilename(
-                title="Load exercise sketch",
-                initialdir=str(initial_directory),
-                filetypes=(("Exercise JSON", "*.json"),),
-            )
-            if not selected_path:
-                return
-        path = Path(selected_path)
+    def _load_exercise(self, selected_path=None, exercise_data=None, source_label=None):
+        if exercise_data is None:
+            if selected_path is None:
+                initial_directory = (
+                    EXERCISE_JSON_DIR
+                    if EXERCISE_JSON_DIR.is_dir()
+                    else USER_DATA_DIRECTORY
+                )
+                selected_path = filedialog.askopenfilename(
+                    title="Load exercise sketch",
+                    initialdir=str(initial_directory),
+                    filetypes=(("Exercise JSON", "*.json"),),
+                )
+                if not selected_path:
+                    return
+            path = Path(selected_path)
+        else:
+            path = None
+            source_label = source_label or "Firestore"
         try:
-            with open(path, "r", encoding="utf-8") as exercise_file:
-                exercise = json.load(exercise_file)
+            if exercise_data is None:
+                with open(path, "r", encoding="utf-8") as exercise_file:
+                    exercise = json.load(exercise_file)
+            else:
+                exercise = deepcopy(exercise_data)
             if (
                 not isinstance(exercise, dict)
                 or exercise.get("format") != "floorball-exercise"
@@ -8147,7 +11024,14 @@ class FloorballSketch:
                 not isinstance(exercise.get(key, ""), str)
                 for key in (
                     "exercise_name",
+                    "exercise_name_swedish",
+                    "exercise_name_english",
+                    "firestore_exercise_id",
+                    "video_path_swedish",
+                    "video_path_english",
                     "voice_audio",
+                    "voice_audio_swedish",
+                    "voice_audio_english",
                     "voice_intro",
                     "voice_audio_text_source",
                     "voice_audio_text_english",
@@ -8157,6 +11041,11 @@ class FloorballSketch:
                 )
             ):
                 raise ValueError("The exercise contains invalid video metadata.")
+            if (
+                "exercise_completed" in exercise
+                and not isinstance(exercise["exercise_completed"], bool)
+            ):
+                raise ValueError("The exercise contains invalid completion metadata.")
             exercise_video_speed = exercise.get("video_playback_speed", 1.0)
             if (
                 isinstance(exercise_video_speed, bool)
@@ -8255,6 +11144,24 @@ class FloorballSketch:
             ):
                 raise ValueError("The exercise contains an invalid flip-pass setting.")
             if any(
+                "transfer_ball" in move
+                and (
+                    not isinstance(move["transfer_ball"], bool)
+                    or move["type"] != "STEAL"
+                )
+                for move in moves
+            ):
+                raise ValueError("The exercise contains an invalid ball-transfer setting.")
+            if any(
+                move["type"] == BALL_TO_SPACE
+                and (
+                    not isinstance(move.get("ball_id"), str)
+                    or not move["ball_id"]
+                )
+                for move in moves
+            ):
+                raise ValueError("The exercise contains an invalid ball-to-space movement.")
+            if any(
                 move["type"] == "ROTATE"
                 and (
                     not isinstance(move.get("start_facing_degrees"), (int, float))
@@ -8263,6 +11170,16 @@ class FloorballSketch:
                 for move in moves
             ):
                 raise ValueError("The exercise contains invalid rotation data.")
+            if any(
+                move.get("type") == "STEAL"
+                and (
+                    not isinstance(move.get("target_player"), str)
+                    or not move["target_player"]
+                    or move["target_player"] == move.get("player")
+                )
+                for move in moves
+            ):
+                raise ValueError("The exercise contains an invalid ball-steal target.")
             if (
                 "show_movement_numbers" in exercise
                 and not isinstance(exercise["show_movement_numbers"], bool)
@@ -8270,6 +11187,13 @@ class FloorballSketch:
                 raise ValueError("The exercise contains an invalid movement-number setting.")
             if any(not isinstance(player, dict) or "id" not in player for player in players):
                 raise ValueError("The exercise contains an invalid player.")
+            player_ids = {player["id"] for player in players}
+            if any(
+                move.get("type") == "STEAL"
+                and move.get("target_player") not in player_ids
+                for move in moves
+            ):
+                raise ValueError("A ball-steal movement refers to a missing player.")
             if any(
                 not isinstance(queue, dict)
                 or "id" not in queue
@@ -8303,11 +11227,27 @@ class FloorballSketch:
                 or any(field not in ball for field in ("id", "player"))
                 or not isinstance(ball.get("id"), str)
                 or not ball["id"]
-                or ball["player"] not in player_ids
+                or (
+                    ball["player"] is not None
+                    and ball["player"] not in player_ids
+                )
+                or (
+                    ball["player"] is None
+                    and (
+                        not isinstance(ball.get("position"), (list, tuple))
+                        or len(ball["position"]) != 2
+                        or any(
+                            isinstance(value, bool)
+                            or not isinstance(value, (int, float))
+                            or not math.isfinite(value)
+                            for value in ball["position"]
+                        )
+                    )
+                )
                 or not isinstance(ball.get("start_frame", 1), (int, float))
                 for ball in balls
             ):
-                raise ValueError("The exercise contains an invalid player ball assignment.")
+                raise ValueError("The exercise contains an invalid ball record.")
             if len({ball["id"] for ball in balls}) != len(balls):
                 raise ValueError("The exercise contains duplicate ball IDs.")
             if not label_intro_delay_applied:
@@ -8360,12 +11300,46 @@ class FloorballSketch:
             exercise.get("show_movement_numbers", True)
         )
         self.exercise_name_var.set(exercise.get("exercise_name", "Floorball exercise"))
+        self.exercise_completed = exercise.get("exercise_completed", False) is True
+        self.exercise_name_swedish_var.set(
+            exercise.get("exercise_name_swedish", "")
+        )
+        self.exercise_name_english_var.set(
+            exercise.get("exercise_name_english", "")
+        )
+        self.firestore_exercise_id_var.set(
+            exercise.get("firestore_exercise_id", "")
+        )
+        self.exercise_video_paths = {
+            "swedish": _resolve_video_path(
+                exercise.get("video_path_swedish", "")
+            ),
+            "english": _resolve_video_path(
+                exercise.get("video_path_english", "")
+            ),
+        }
         self.goal_placement_var.set(
             GOAL_PLACEMENT_VALUES[exercise.get("goal_placement", "none")]
         )
-        self.voice_audio_var.set(exercise.get("voice_audio", ""))
+        legacy_voice_audio = exercise.get("voice_audio", "")
+        self.voice_audio_swedish_var.set(
+            _portable_audio_path(
+                _resolve_audio_path(
+                    exercise.get("voice_audio_swedish", legacy_voice_audio)
+                )
+            )
+        )
+        self.voice_audio_english_var.set(
+            _portable_audio_path(
+                _resolve_audio_path(
+                    exercise.get("voice_audio_english", legacy_voice_audio)
+                )
+            )
+        )
         self.voice_intro_var.set(exercise.get("voice_intro", ""))
-        self.voice_audio_text_source = exercise.get("voice_audio_text_source", "")
+        self._set_voice_audio_text_source(
+            exercise.get("voice_audio_text_source", "")
+        )
         self.voice_audio_text_english = exercise.get("voice_audio_text_english", "")
         self.voice_intro_text_source = exercise.get("voice_intro_text_source", "")
         self.voice_intro_text_english = exercise.get("voice_intro_text_english", "")
@@ -8454,7 +11428,11 @@ class FloorballSketch:
         self.selected_timeline_pause = None
         self._refresh_players()
         self._frame_changed()
-        self.status_var.set(f"Loaded exercise from {Path(path).name}.")
+        self._loaded_exercise_json_path = path
+        self._latest_render_firestore_id = self.firestore_exercise_id_var.get().strip()
+        self._update_firebase_upload_menu_state()
+        exercise_source = path.name if path is not None else source_label
+        self.status_var.set(f"Loaded exercise from {exercise_source}.")
 
     @staticmethod
     def _find_blender_executable():
@@ -8477,23 +11455,278 @@ class FloorballSketch:
         except FileNotFoundError:
             pass
 
+    def _show_gif_area_dialog(
+        self,
+        on_select=None,
+        preview_exercise_path=None,
+        initial_selected_quadrants=None,
+    ):
+        preview_exercise = None
+        if preview_exercise_path is not None:
+            try:
+                with open(preview_exercise_path, "r", encoding="utf-8") as exercise_file:
+                    preview_exercise = json.load(exercise_file)
+                if (
+                    not isinstance(preview_exercise, dict)
+                    or preview_exercise.get("format") != "floorball-exercise"
+                    or not isinstance(preview_exercise.get("players"), list)
+                    or not isinstance(preview_exercise.get("movements"), list)
+                    or not isinstance(preview_exercise.get("queues", []), list)
+                    or not isinstance(preview_exercise.get("equipment", []), list)
+                    or preview_exercise.get("goal_placement", "none")
+                    not in GOAL_PLACEMENT_VALUES
+                ):
+                    raise ValueError("The selected file is not a valid exercise sketch.")
+                balls = preview_exercise.get("balls")
+                if balls is not None and not isinstance(balls, list):
+                    raise ValueError("The selected exercise has invalid ball data.")
+                video_speed = preview_exercise.get("video_playback_speed", 1.0)
+                if (
+                    isinstance(video_speed, bool)
+                    or not isinstance(video_speed, (int, float))
+                    or not math.isfinite(video_speed)
+                    or not 0.1 <= video_speed <= 1.0
+                ):
+                    raise ValueError("The selected exercise has an invalid video speed.")
+                if (
+                    "show_movement_numbers" in preview_exercise
+                    and not isinstance(preview_exercise["show_movement_numbers"], bool)
+                ):
+                    raise ValueError(
+                        "The selected exercise has an invalid movement-number setting."
+                    )
+                upgrade_exercise_timeline(preview_exercise)
+                if balls is None:
+                    preview_exercise["balls"] = infer_ball_assignments(
+                        preview_exercise["movements"]
+                    )
+            except (
+                OSError,
+                UnicodeError,
+                json.JSONDecodeError,
+                KeyError,
+                TypeError,
+                ValueError,
+            ) as error:
+                messagebox.showerror(
+                    APP_TITLE,
+                    f"Could not preview the selected exercise:\n{error}",
+                    parent=self.root,
+                )
+                return
+
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Select GIF area" if on_select else "Create overview GIF")
+        dialog.transient(self.root)
+        dialog.geometry("760x520")
+        dialog.minsize(600, 440)
+
+        content = ttk.Frame(dialog, padding=12)
+        content.pack(fill="both", expand=True)
+        ttk.Label(
+            content,
+            text=(
+                (
+                    f"Previewing {preview_exercise.get('exercise_name') or Path(preview_exercise_path).stem}. "
+                    if preview_exercise is not None
+                    else ""
+                )
+                + "Click quadrants to include or exclude them. "
+                "The GIF uses the rectangle around the selected quadrants."
+            ),
+            wraplength=700,
+        ).pack(anchor="w", pady=(0, 8))
+
+        if initial_selected_quadrants is None:
+            selected_quadrants = set(GIF_COURT_QUADRANTS)
+        else:
+            _gif_court_crop_bounds(initial_selected_quadrants)
+            selected_quadrants = set(initial_selected_quadrants)
+        court_bounds = {"value": (0, 0, 0, 0)}
+        preview_background_photo = {"image": None}
+        preview = tk.Canvas(
+            content,
+            height=360,
+            background="#20242b",
+            highlightthickness=0,
+        )
+        preview.pack(fill="both", expand=True)
+
+        preview_state = copy(self)
+        preview_state.canvas = preview
+        preview_state.background_photo = None
+        preview_state.background_size = None
+        preview_state.view_zoom = 1.0
+        preview_state.view_pan_x = 0.0
+        preview_state.view_pan_y = 0.0
+        preview_state.current_stroke = []
+        preview_state.selected_player = None
+        preview_state.selected_queue = None
+        preview_state.selected_timeline_move = None
+        preview_state.selected_timeline_moves = []
+        if preview_exercise is not None:
+            preview_state.players = preview_exercise["players"]
+            preview_state.queues = preview_exercise.get("queues", [])
+            preview_state.equipment = preview_exercise.get("equipment", [])
+            preview_state.balls = preview_exercise["balls"]
+            preview_state.moves = preview_exercise["movements"]
+            preview_state.video_text_overlays = preview_exercise.get(
+                "video_text_overlays",
+                [],
+            )
+            preview_state.goal_placement_var = tk.StringVar(
+                master=dialog,
+                value=GOAL_PLACEMENT_VALUES[
+                    preview_exercise.get("goal_placement", "none")
+                ],
+            )
+            preview_state.show_movement_numbers_var = tk.BooleanVar(
+                master=dialog,
+                value=preview_exercise.get("show_movement_numbers", True),
+            )
+            preview_state.frame_var = tk.StringVar(master=dialog, value="1")
+            preview_state.current_move_type = tk.StringVar(
+                master=dialog,
+                value="RUN",
+            )
+            preview_state.path_style = tk.StringVar(
+                master=dialog,
+                value="Smooth",
+            )
+            preview_state.label_intro_delay_applied = preview_exercise.get(
+                "label_intro_delay_applied",
+                False,
+            )
+            preview_state.label_intro_duration_seconds = preview_exercise.get(
+                "label_intro_duration_seconds",
+                LABEL_INTRO_DURATION_SECONDS,
+            )
+            preview_state._timeline_video_speed = (
+                float(preview_exercise.get("video_playback_speed", 1.0)) * 100.0
+            )
+
+        def draw_sketch_preview():
+            preview_state.background_size = None
+            preview_state._draw()
+            preview_background_photo["image"] = preview_state.background_photo
+            return preview_state._zoomed_canvas_rect()
+
+        def draw_preview(_event=None):
+            x0, y0, x1, y1 = draw_sketch_preview()
+            court_width = x1 - x0
+            court_height = y1 - y0
+            court_bounds["value"] = (x0, y0, x1, y1)
+
+            for quadrant in GIF_COURT_QUADRANTS:
+                left, top, right, bottom = _image_region_bounds({
+                    "court_region": "quarter",
+                    "court_quadrant": quadrant,
+                })
+                selected = quadrant in selected_quadrants
+                quadrant_x0 = x0 + left * court_width
+                quadrant_y0 = y0 + top * court_height
+                quadrant_x1 = x0 + right * court_width
+                quadrant_y1 = y0 + bottom * court_height
+                preview.create_rectangle(
+                    quadrant_x0,
+                    quadrant_y0,
+                    quadrant_x1,
+                    quadrant_y1,
+                    fill="",
+                    outline="#ffe873" if selected else "#8993a1",
+                    width=3 if selected else 2,
+                )
+                quadrant_label = quadrant.replace("_", " ").title()
+                preview.create_text(
+                    quadrant_x0 + 8,
+                    quadrant_y0 + 8,
+                    anchor="nw",
+                    text=f"{quadrant_label} {'ON' if selected else 'OFF'}",
+                    fill="#ffe873" if selected else "#f2f4f8",
+                    font=("Segoe UI", 8, "bold"),
+                )
+
+        def toggle_quadrant(event):
+            x0, y0, x1, y1 = court_bounds["value"]
+            if not (x0 <= event.x <= x1 and y0 <= event.y <= y1):
+                return
+            horizontal = "left" if event.x < (x0 + x1) / 2 else "right"
+            vertical = "top" if event.y < (y0 + y1) / 2 else "bottom"
+            quadrant = f"{vertical}_{horizontal}"
+            if quadrant in selected_quadrants:
+                selected_quadrants.remove(quadrant)
+            else:
+                selected_quadrants.add(quadrant)
+            create_button.configure(
+                state="normal" if selected_quadrants else "disabled"
+            )
+            draw_preview()
+
+        preview.bind("<Configure>", draw_preview)
+        preview.bind("<Button-1>", toggle_quadrant)
+
+        buttons = ttk.Frame(content)
+        buttons.pack(fill="x", pady=(8, 0))
+        ttk.Button(
+            buttons,
+            text="Cancel",
+            command=dialog.destroy,
+        ).pack(side="right")
+
+        def create_gif():
+            if not selected_quadrants:
+                return
+            selected = tuple(
+                quadrant
+                for quadrant in GIF_COURT_QUADRANTS
+                if quadrant in selected_quadrants
+            )
+            dialog.destroy()
+            if on_select is not None:
+                on_select(selected)
+            else:
+                self._launch_blender(
+                    render_mode="gif",
+                    gif_selected_quadrants=selected,
+                )
+
+        create_button = ttk.Button(
+            buttons,
+            text="Use selected area" if on_select else "Create GIF",
+            command=create_gif,
+        )
+        create_button.pack(side="right", padx=(0, 6))
+        dialog.bind("<Return>", lambda _event: create_gif())
+        dialog.grab_set()
+        draw_preview()
+
     def _launch_blender(
         self,
         render_mode=None,
         image_movement_selection=None,
         fast_preview=False,
         queue_item=None,
+        gif_selected_quadrants=None,
     ):
         if queue_item is None and not self.players and not self.queues:
             messagebox.showwarning(APP_TITLE, "Place at least one player or queue before launching Blender.")
             return
-        if render_mode == "video" and self._rendering_video and queue_item is None:
-            messagebox.showinfo(APP_TITLE, "An exercise video is already being created.")
+        if (
+            render_mode in ("video", "gif")
+            and self._rendering_video
+            and queue_item is None
+        ):
+            messagebox.showinfo(APP_TITLE, "An exercise render is already running.")
             return
         exercise_name = (
             queue_item["name"]
             if queue_item is not None
             else self.exercise_name_var.get().strip()
+        )
+        exercise_name_swedish = (
+            queue_item["name_swedish"]
+            if queue_item is not None
+            else self.exercise_name_swedish_var.get().strip() or exercise_name
         )
         if render_mode == "video" and not exercise_name:
             messagebox.showwarning(APP_TITLE, "Enter an exercise name before creating the video.")
@@ -8506,13 +11739,27 @@ class FloorballSketch:
         audio_paths = (
             {
                 key: queue_item[key]
-                for key in ("voice_intro", "voice_audio", "music_audio")
+                for key in (
+                    "voice_intro",
+                    "voice_audio_swedish",
+                    "voice_audio_english",
+                    "music_audio",
+                )
             }
             if queue_item is not None
             else {
-                "voice_intro": self.voice_intro_var.get().strip(),
-                "voice_audio": self.voice_audio_var.get().strip(),
-                "music_audio": self.music_audio_var.get().strip(),
+                "voice_intro": _resolve_audio_path(
+                    self.voice_intro_var.get().strip()
+                ),
+                "voice_audio_swedish": _resolve_audio_path(
+                    self.voice_audio_swedish_var.get().strip()
+                ),
+                "voice_audio_english": _resolve_audio_path(
+                    self.voice_audio_english_var.get().strip()
+                ),
+                "music_audio": _resolve_audio_path(
+                    self.music_audio_var.get().strip()
+                ),
             }
         )
         if render_mode == "video":
@@ -8533,7 +11780,8 @@ class FloorballSketch:
                 return
             for label, variable in (
                 ("Intro voice-over", audio_paths["voice_intro"]),
-                ("Voice-over after intro", audio_paths["voice_audio"]),
+                ("Swedish voice-over", audio_paths["voice_audio_swedish"]),
+                ("English voice-over", audio_paths["voice_audio_english"]),
                 ("Music", audio_paths["music_audio"]),
             ):
                 selected_path = variable
@@ -8560,7 +11808,7 @@ class FloorballSketch:
                 "Place template.blend beside floorball_sketch.py.",
             )
             return
-        script_path = Path(__file__).with_name("apply_sketch_in_blender.py")
+        script_path = RESOURCE_DIRECTORY / "apply_sketch_in_blender.py"
         if not script_path.is_file():
             messagebox.showerror(APP_TITLE, f"Could not find the Blender import script:\n{script_path}")
             return
@@ -8587,10 +11835,43 @@ class FloorballSketch:
         working_directory = (
             RENDER_OUTPUT_DIRECTORY if render_mode else BLENDER_SESSION_DIRECTORY
         ) / f"{safe_name}_{timestamp}"
-        working_blend_path = blend_path.with_name(
+        working_blend_name = (
             f"{blend_path.stem}_{safe_name}_{timestamp}{blend_path.suffix}"
         )
+        working_blend_path = (
+            working_directory / working_blend_name
+            if IS_FROZEN
+            else blend_path.with_name(working_blend_name)
+        )
         exercise_path = working_directory / "floorball_exercise.json"
+        video_json_target_path = None
+        video_firestore_id = ""
+        if render_mode == "video":
+            video_firestore_id = (
+                queue_item.get("firestore_exercise_id", "")
+                if queue_item is not None
+                else getattr(
+                    getattr(self, "firestore_exercise_id_var", None),
+                    "get",
+                    lambda: "",
+                )().strip()
+            )
+            video_json_target_path = (
+                queue_item["path"]
+                if queue_item is not None
+                else getattr(self, "_loaded_exercise_json_path", None) or exercise_path
+            )
+        elif render_mode is None:
+            self._custom_blender_session = None
+            video_json_target_path = (
+                getattr(self, "_loaded_exercise_json_path", None)
+                or exercise_path
+            )
+            video_firestore_id = getattr(
+                getattr(self, "firestore_exercise_id_var", None),
+                "get",
+                lambda: "",
+            )().strip()
 
         if render_mode == "video" and queue_item is None:
             self._rescale_timeline_for_video_speed(video_speed_percent)
@@ -8598,6 +11879,7 @@ class FloorballSketch:
         try:
             working_directory.mkdir(parents=True, exist_ok=False)
             shutil.copy2(blend_path, working_blend_path)
+            initial_blend_mtime_ns = working_blend_path.stat().st_mtime_ns
             if queue_item is None:
                 self._write_exercise(
                     exercise_path,
@@ -8620,7 +11902,7 @@ class FloorballSketch:
             return
         try:
             command = [str(blender_executable)]
-            if render_mode == "video":
+            if render_mode in ("video", "images", "gif") and not fast_preview:
                 command.append("--background")
             command.extend([str(working_blend_path), "--python", str(script_path)])
             if render_mode:
@@ -8630,10 +11912,24 @@ class FloorballSketch:
                     command.extend(["--video-speed", str(video_speed_percent / 100)])
                     if fast_preview:
                         command.append("--fast-preview")
-            process = subprocess.Popen(
-                command,
-                cwd=str(working_directory),
+            render_log_path = (
+                working_directory / "blender_render.log"
+                if render_mode is not None
+                else None
             )
+            if render_log_path is None:
+                process = subprocess.Popen(
+                    command,
+                    cwd=str(working_directory),
+                )
+            else:
+                with render_log_path.open("wb") as log_file:
+                    process = subprocess.Popen(
+                        command,
+                        cwd=str(working_directory),
+                        stdout=log_file,
+                        stderr=subprocess.STDOUT,
+                    )
         except OSError as error:
             cleanup_error = ""
             try:
@@ -8645,11 +11941,21 @@ class FloorballSketch:
                 f"Could not start Blender:\n{error}{cleanup_error}",
             )
             return
+        if render_log_path is not None:
+            self._start_render_log(
+                render_log_path,
+                f"Started {render_mode} render for {exercise_name}.",
+            )
         if render_mode == "video":
             self._rendering_video = True
             self.render_menu.entryconfigure("Create exercise video", state="disabled")
             self.render_menu.entryconfigure("Create quick preview", state="disabled")
+            self.render_menu.entryconfigure("Create overview GIF", state="disabled")
             self.render_menu.entryconfigure("Queue saved exercise videos...", state="disabled")
+            self.custom_menu.entryconfigure(
+                "Render saved Blender file...",
+                state="disabled",
+            )
             render_description = "quick preview" if fast_preview else "camera videos"
             self.status_var.set(
                 f"Rendering video {self._video_render_queue_index + 1}/"
@@ -8663,8 +11969,10 @@ class FloorballSketch:
                     process,
                     render_directory,
                     exercise_name,
+                    exercise_name_swedish,
                     audio_paths["voice_intro"],
-                    audio_paths["voice_audio"],
+                    audio_paths["voice_audio_swedish"],
+                    audio_paths["voice_audio_english"],
                     audio_paths["music_audio"],
                     deepcopy(
                         queue_item["pause_intervals"]
@@ -8674,6 +11982,36 @@ class FloorballSketch:
                     fast_preview,
                     queue_item,
                     working_blend_path,
+                    video_json_target_path,
+                    exercise_path,
+                    video_firestore_id,
+                ),
+                daemon=True,
+            ).start()
+        elif render_mode == "gif":
+            self._rendering_video = True
+            for label in (
+                "Create exercise video",
+                "Create quick preview",
+                "Create overview GIF",
+                "Queue saved exercise videos...",
+            ):
+                self.render_menu.entryconfigure(label, state="disabled")
+            self.custom_menu.entryconfigure(
+                "Render saved Blender file...",
+                state="disabled",
+            )
+            gif_path = render_directory / f"{safe_name}_overview.gif"
+            self.status_var.set(f"Rendering overview GIF in {render_directory}")
+            threading.Thread(
+                target=self._finish_gif_render,
+                args=(
+                    process,
+                    render_directory,
+                    gif_path,
+                    working_blend_path,
+                    gif_selected_quadrants,
+                    queue_item,
                 ),
                 daemon=True,
             ).start()
@@ -8711,6 +12049,29 @@ class FloorballSketch:
                 daemon=True,
             ).start()
         else:
+            self._custom_blender_session = {
+                "working_directory": working_directory,
+                "working_blend_path": working_blend_path,
+                "initial_blend_mtime_ns": initial_blend_mtime_ns,
+                "render_directory": working_directory / "custom_render",
+                "blender_executable": blender_executable,
+                "script_path": script_path,
+                "exercise_name": exercise_name or "Floorball exercise",
+                "exercise_name_swedish": (
+                    exercise_name_swedish
+                    or exercise_name
+                    or "Floorball exercise"
+                ),
+                "voice_intro": audio_paths["voice_intro"],
+                "voice_audio_swedish": audio_paths["voice_audio_swedish"],
+                "voice_audio_english": audio_paths["voice_audio_english"],
+                "music_audio": audio_paths["music_audio"],
+                "pause_intervals": deepcopy(
+                    getattr(self, "pause_intervals", [])
+                ),
+                "video_json_target_path": video_json_target_path,
+                "video_firestore_id": video_firestore_id,
+            }
             self.status_var.set(
                 f"Opened a working copy in Blender: {working_blend_path}"
             )
@@ -8758,6 +12119,9 @@ class FloorballSketch:
         self.root.after(0, self._images_render_succeeded, output_paths)
 
     def _images_render_succeeded(self, output_paths):
+        self._stop_render_log(
+            "Images created: " + ", ".join(str(path) for path in output_paths)
+        )
         self.status_var.set(
             "Created images: " + ", ".join(str(path) for path in output_paths)
         )
@@ -8778,13 +12142,276 @@ class FloorballSketch:
         self.root.after(0, self._view_render_succeeded, render_label, output_path)
 
     def _view_render_succeeded(self, render_label, output_path):
+        self._stop_render_log(f"Created {render_label}: {output_path}")
         self.status_var.set(f"Created {render_label}: {output_path}")
 
     def _view_render_failed(self, render_label, error):
+        self._stop_render_log(f"{render_label.title()} render failed: {error}")
         self.status_var.set(f"{render_label.title()} rendering failed.")
         messagebox.showerror(
             APP_TITLE,
             f"Could not render the {render_label}:\n{error}",
+        )
+
+    def _finish_custom_blender_render(self):
+        if self._rendering_video:
+            messagebox.showinfo(APP_TITLE, "A video render is already running.")
+            return
+        session = getattr(self, "_custom_blender_session", None)
+        if session is None:
+            messagebox.showinfo(
+                APP_TITLE,
+                "Choose Open in Blender first, then save the Blender file.",
+            )
+            return
+
+        blend_path = Path(session["working_blend_path"])
+        if not blend_path.is_file():
+            messagebox.showerror(
+                APP_TITLE,
+                f"The Blender file could not be found:\n{blend_path}",
+            )
+            return
+        try:
+            if blend_path.stat().st_mtime_ns <= session["initial_blend_mtime_ns"]:
+                messagebox.showinfo(
+                    APP_TITLE,
+                    "Save the Blender file with Ctrl+S before rendering it.",
+                )
+                return
+        except OSError as error:
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not check the saved Blender file:\n{error}",
+            )
+            return
+
+        render_directory = Path(session["render_directory"])
+        log_path = render_directory / "custom_render.log"
+        command = [
+            str(session["blender_executable"]),
+            "--background",
+            str(blend_path),
+            "--python",
+            str(session["script_path"]),
+            "--",
+            "--render-custom-cameras",
+            str(render_directory),
+        ]
+        try:
+            render_directory.mkdir(parents=True, exist_ok=True)
+            with log_path.open("wb") as log_file:
+                process = subprocess.Popen(
+                    command,
+                    cwd=str(session["working_directory"]),
+                    stdout=log_file,
+                    stderr=subprocess.STDOUT,
+                    creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                )
+        except OSError as error:
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not start the Blender render:\n{error}",
+            )
+            return
+
+        self._start_render_log(
+            log_path,
+            "Started custom Blender camera render for "
+            f"{session.get('exercise_name', 'custom exercise')}.",
+        )
+        self._rendering_video = True
+        for label in (
+            "Create exercise video",
+            "Create quick preview",
+            "Create overview GIF",
+            "Queue saved exercise videos...",
+        ):
+            self.render_menu.entryconfigure(label, state="disabled")
+        self.custom_menu.entryconfigure(
+            "Render saved Blender file...",
+            state="disabled",
+        )
+        self.status_var.set(f"Rendering saved Blender file: {blend_path}")
+        threading.Thread(
+            target=self._compose_custom_blender_render,
+            args=(process, session),
+            daemon=True,
+        ).start()
+
+    def _compose_custom_blender_render(self, process, session):
+        try:
+            return_code = process.wait()
+            if return_code:
+                raise RuntimeError(
+                    f"Blender exited with code {return_code}. "
+                    f"See {session['render_directory'] / 'custom_render.log'}."
+                )
+
+            render_directory = Path(session["render_directory"])
+            camera_paths = (
+                render_directory / "overview.mp4",
+                render_directory / "action.mp4",
+            )
+            missing = [path for path in camera_paths if not path.is_file()]
+            if missing:
+                raise FileNotFoundError(
+                    "Blender did not create the expected camera videos: "
+                    + ", ".join(str(path) for path in missing)
+                )
+
+            self.root.after(
+                0,
+                self._append_render_log_message,
+                "Blender camera renders finished; composing the exercise videos.",
+            )
+            self.root.after(
+                0,
+                self.status_var.set,
+                f"Combining custom camera videos in {render_directory}",
+            )
+            output_paths = []
+            for language, title, voice_audio in (
+                (
+                    "swedish",
+                    session["exercise_name_swedish"] or session["exercise_name"],
+                    session["voice_audio_swedish"],
+                ),
+                (
+                    "english",
+                    session["exercise_name"] or "Floorball exercise",
+                    session["voice_audio_english"],
+                ),
+            ):
+                self.root.after(
+                    0,
+                    self._append_render_log_message,
+                    f"Composing {language} video.",
+                )
+                output_path = _compose_exercise_video(
+                    render_directory,
+                    title,
+                    session["voice_intro"],
+                    voice_audio,
+                    session["music_audio"],
+                    session["pause_intervals"],
+                    output_language=language,
+                )
+                if not output_path.is_file():
+                    raise FileNotFoundError(
+                        f"The finished {language} custom video was not created: "
+                        f"{output_path}"
+                    )
+                output_paths.append(output_path)
+
+            self.root.after(
+                0,
+                self._video_render_succeeded,
+                tuple(output_paths),
+                None,
+                session["video_json_target_path"],
+                None,
+                session["video_firestore_id"],
+            )
+        except Exception as error:
+            self.root.after(0, self._video_render_failed, str(error))
+
+    def _finish_gif_render(
+        self,
+        process,
+        render_directory,
+        output_path,
+        working_blend_path,
+        selected_quadrants=None,
+        queue_item=None,
+    ):
+        frame_directory = Path(render_directory) / "overview_frames"
+        try:
+            try:
+                return_code = process.wait()
+            finally:
+                self._remove_working_blend_file(working_blend_path)
+            if return_code:
+                raise RuntimeError(f"Blender exited with code {return_code}.")
+            _create_overview_gif(
+                frame_directory,
+                output_path,
+                selected_quadrants=selected_quadrants,
+            )
+            cleanup_error = ""
+            try:
+                shutil.rmtree(frame_directory)
+            except OSError as error:
+                cleanup_error = str(error)
+        except Exception as error:
+            self.root.after(0, self._gif_render_failed, str(error), queue_item)
+            return
+        self.root.after(
+            0,
+            self._gif_render_succeeded,
+            output_path,
+            cleanup_error,
+            queue_item,
+        )
+
+    def _gif_render_succeeded(self, output_path, cleanup_error="", queue_item=None):
+        self._stop_render_log(f"Overview GIF created: {output_path}")
+        self._rendering_video = False
+        if queue_item is not None:
+            self._video_queue_gif_succeeded(output_path, queue_item)
+            if cleanup_error:
+                messagebox.showwarning(
+                    APP_TITLE,
+                    "The GIF was created, but temporary render frames could not be "
+                    f"removed:\n{cleanup_error}",
+                )
+            return
+        for label in (
+            "Create exercise video",
+            "Create quick preview",
+            "Create overview GIF",
+            "Queue saved exercise videos...",
+        ):
+            self.render_menu.entryconfigure(label, state="normal")
+        self.custom_menu.entryconfigure(
+            "Render saved Blender file...",
+            state="normal",
+        )
+        self._update_firebase_upload_menu_state()
+        self.status_var.set(f"Created overview GIF: {output_path}")
+        if cleanup_error:
+            messagebox.showwarning(
+                APP_TITLE,
+                "The GIF was created, but temporary render frames could not be "
+                f"removed:\n{cleanup_error}",
+            )
+
+    def _gif_render_failed(self, error, queue_item=None):
+        self._stop_render_log(f"Overview GIF rendering failed: {error}")
+        self._rendering_video = False
+        if queue_item is not None:
+            self._clear_video_render_queue()
+            self.status_var.set("The video queue stopped because GIF rendering failed.")
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not create the overview GIF for '{queue_item['name']}':\n{error}",
+            )
+            return
+        for label in (
+            "Create exercise video",
+            "Create quick preview",
+            "Create overview GIF",
+            "Queue saved exercise videos...",
+        ):
+            self.render_menu.entryconfigure(label, state="normal")
+        self.custom_menu.entryconfigure(
+            "Render saved Blender file...",
+            state="normal",
+        )
+        self.status_var.set("Overview GIF rendering failed.")
+        messagebox.showerror(
+            APP_TITLE,
+            f"Could not create the overview GIF:\n{error}",
         )
 
     def _finish_video_render(
@@ -8792,13 +12419,18 @@ class FloorballSketch:
         process,
         render_directory,
         exercise_name,
+        exercise_name_swedish,
         voice_intro,
-        voice_audio,
+        voice_audio_swedish,
+        voice_audio_english,
         music_audio,
         pause_intervals,
         fast_preview,
         queue_item=None,
         working_blend_path=None,
+        video_json_target_path=None,
+        exercise_snapshot_path=None,
+        video_firestore_id="",
     ):
         try:
             try:
@@ -8809,22 +12441,49 @@ class FloorballSketch:
                 raise RuntimeError(f"Blender exited with code {return_code}.")
             self.root.after(
                 0,
+                self._append_render_log_message,
+                "Blender camera renders finished; composing the exercise videos.",
+            )
+            self.root.after(
+                0,
                 self.status_var.set,
                 f"Combining camera videos and audio in {render_directory}",
             )
-            output_path = _compose_exercise_video(
-                render_directory,
-                exercise_name,
-                voice_intro,
-                voice_audio,
-                music_audio,
-                pause_intervals,
-                fast_preview,
-            )
-            if not output_path.is_file():
-                raise FileNotFoundError(
-                    f"The finished exercise video was not created: {output_path}"
+            output_paths = []
+            for language, title, voice_audio in (
+                ("swedish", exercise_name_swedish, voice_audio_swedish),
+                ("english", exercise_name, voice_audio_english),
+            ):
+                self.root.after(
+                    0,
+                    self._append_render_log_message,
+                    f"Composing {language} video.",
                 )
+                output_path = _compose_exercise_video(
+                    render_directory,
+                    title,
+                    voice_intro,
+                    voice_audio,
+                    music_audio,
+                    pause_intervals,
+                    fast_preview,
+                    output_language=language,
+                )
+                if not output_path.is_file():
+                    raise FileNotFoundError(
+                        f"The finished {language} exercise video was not created: "
+                        f"{output_path}"
+                    )
+                output_paths.append(output_path)
+            if fast_preview:
+                for camera_name in ("overview", "action"):
+                    frame_directory = (
+                        Path(render_directory) / f"viewport_{camera_name}_frames"
+                    )
+                    for frame_path in frame_directory.glob(f"{camera_name}*.jpg"):
+                        frame_path.unlink()
+                    frame_directory.rmdir()
+            output_paths = tuple(output_paths)
             still_image_path = None
             if not fast_preview:
                 still_image_path = Path(render_directory) / "full_exercise.png"
@@ -8832,7 +12491,10 @@ class FloorballSketch:
                     raise FileNotFoundError(
                         f"The complete exercise image was not created: {still_image_path}"
                     )
-            completion_log = f"Exercise video completed: {output_path}"
+            completion_log = (
+                "Exercise videos completed: "
+                + ", ".join(str(path) for path in output_paths)
+            )
             if still_image_path is not None:
                 completion_log += f"; overview image: {still_image_path}"
             print(completion_log, flush=True)
@@ -8843,24 +12505,58 @@ class FloorballSketch:
             self.root.after(
                 0,
                 self._video_queue_item_succeeded,
-                output_path,
+                output_paths,
                 still_image_path,
+                queue_item,
             )
         else:
+            callback_args = (
+                output_paths,
+                still_image_path,
+            )
+            if video_json_target_path is not None:
+                callback_args += (
+                    video_json_target_path,
+                    exercise_snapshot_path,
+                    video_firestore_id,
+                )
             self.root.after(
                 0,
                 self._video_render_succeeded,
-                output_path,
-                still_image_path,
+                *callback_args,
             )
 
-    def _video_render_succeeded(self, output_path, still_image_path=None):
+    def _video_render_succeeded(
+        self,
+        output_paths,
+        still_image_path=None,
+        video_json_target_path=None,
+        exercise_snapshot_path=None,
+        firestore_exercise_id="",
+    ):
+        self._stop_render_log(
+            "Exercise videos created: " + ", ".join(str(path) for path in output_paths)
+        )
+        if video_json_target_path:
+            self._record_rendered_video_pair(
+                output_paths,
+                video_json_target_path,
+                exercise_snapshot_path,
+                firestore_exercise_id,
+            )
         self._rendering_video = False
         self.render_menu.entryconfigure("Create exercise video", state="normal")
         self.render_menu.entryconfigure("Create quick preview", state="normal")
+        self.render_menu.entryconfigure("Create overview GIF", state="normal")
         self.render_menu.entryconfigure("Queue saved exercise videos...", state="normal")
+        self.custom_menu.entryconfigure(
+            "Render saved Blender file...",
+            state="normal",
+        )
+        self._update_firebase_upload_menu_state()
         self.status_var.set(
-            f"Created complete exercise video: {output_path}"
+            "Created complete exercise videos: "
+            + ", ".join(str(path) for path in output_paths)
             + (
                 f"; overview image: {still_image_path}"
                 if still_image_path is not None
@@ -8868,10 +12564,106 @@ class FloorballSketch:
             )
         )
 
+    def _open_exercise_video(self, language):
+        video_path = getattr(self, "exercise_video_paths", {}).get(language, "")
+        if not video_path:
+            messagebox.showwarning(
+                APP_TITLE,
+                f"No {language} exercise video is saved for this exercise.",
+            )
+            return
+        path = Path(video_path)
+        if not path.is_file():
+            messagebox.showerror(
+                APP_TITLE,
+                f"The saved {language} exercise video could not be found:\n{path}",
+            )
+            return
+        open_file = getattr(os, "startfile", None)
+        if open_file is None:
+            messagebox.showerror(
+                APP_TITLE,
+                "Opening videos from the GUI is supported on Windows.",
+            )
+            return
+        try:
+            open_file(str(path))
+        except OSError as error:
+            messagebox.showerror(
+                APP_TITLE,
+                f"Could not open the {language} exercise video:\n{error}",
+            )
+
+    def _upload_latest_exercise_videos(self):
+        exercise_id = getattr(self, "_latest_render_firestore_id", "").strip()
+        if not exercise_id:
+            messagebox.showwarning(
+                APP_TITLE,
+                "Add a Firestore exercise ID before uploading videos.",
+            )
+            return
+        video_paths = getattr(self, "exercise_video_paths", {})
+        paths = {
+            "swedish": video_paths.get("swedish", ""),
+            "english": video_paths.get("english", ""),
+        }
+        missing = [
+            f"{language.title()}: {path or 'no saved video path'}"
+            for language, path in paths.items()
+            if not path or not Path(path).is_file()
+        ]
+        if missing:
+            messagebox.showerror(
+                APP_TITLE,
+                "Both rendered video files must exist before uploading:\n"
+                + "\n".join(missing),
+            )
+            return
+        if getattr(self, "_firebase_uploading", False):
+            return
+
+        self._firebase_uploading = True
+        self._update_firebase_upload_menu_state()
+        self.status_var.set("Uploading exercise videos to Firebase...")
+
+        def upload():
+            try:
+                from firebase_video_uploader import upload_exercise_video_pair
+
+                urls = upload_exercise_video_pair(
+                    exercise_id,
+                    paths["swedish"],
+                    paths["english"],
+                    FIREBASE_SERVICE_ACCOUNT_PATH,
+                    FIREBASE_STORAGE_BUCKET,
+                )
+            except Exception as error:
+                self.root.after(0, self._firebase_upload_failed, str(error))
+                return
+            self.root.after(0, self._firebase_upload_succeeded, urls)
+
+        threading.Thread(target=upload, daemon=True).start()
+
+    def _firebase_upload_succeeded(self, _urls):
+        self._firebase_uploading = False
+        self._update_firebase_upload_menu_state()
+        self.status_var.set("Uploaded both videos and updated the Firestore exercise.")
+        messagebox.showinfo(
+            APP_TITLE,
+            "Uploaded Swedish and English videos and updated the Firestore URLs.",
+        )
+
+    def _firebase_upload_failed(self, error):
+        self._firebase_uploading = False
+        self._update_firebase_upload_menu_state()
+        self.status_var.set("Firebase video upload failed.")
+        messagebox.showerror(APP_TITLE, f"Could not upload exercise videos:\n{error}")
+
     def _video_render_failed(self, error):
+        self._stop_render_log(f"Exercise video creation failed: {error}")
         self._clear_video_render_queue()
         self.status_var.set("Exercise video creation failed.")
-        messagebox.showerror(APP_TITLE, f"Could not create the exercise video:\n{error}")
+        messagebox.showerror(APP_TITLE, f"Could not create the exercise videos:\n{error}")
 
 
 def main():

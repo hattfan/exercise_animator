@@ -1,12 +1,79 @@
 import json
+import os
+import tempfile
 from pathlib import Path
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
 from urllib.request import Request, urlopen
 
+from app_paths import get_user_data_directory
+
 
 API_BASE_URL = "https://api.elevenlabs.io"
-DEFAULT_MODEL_ID = "eleven_multilingual_v2"
+DEFAULT_MODEL_ID = "eleven_v4"
+DEFAULT_VOICE_NAME = "Roger - Laid-Back, Casual, Resonant"
+API_KEY_ENV_VAR = "ELEVENLABS_API_KEY"
+API_KEY_ENV_VARS = (API_KEY_ENV_VAR, "ELEVEN_LABS_API_KEY")
+
+
+def find_default_voice(voices):
+    exact_match = next(
+        (
+            voice for voice in voices
+            if voice.get("name", "").casefold() == DEFAULT_VOICE_NAME.casefold()
+        ),
+        None,
+    )
+    if exact_match is not None:
+        return exact_match
+
+    roger_matches = [
+        voice for voice in voices
+        if voice.get("name", "").casefold().startswith("roger")
+    ]
+    return roger_matches[0] if len(roger_matches) == 1 else None
+
+
+def get_api_key(env_file=None):
+    for env_var in API_KEY_ENV_VARS:
+        api_key = os.environ.get(env_var, "").strip()
+        if api_key:
+            return api_key
+
+    env_path = (
+        Path(env_file)
+        if env_file is not None
+        else get_user_data_directory() / ".env"
+    )
+    try:
+        lines = env_path.read_text(encoding="utf-8-sig").splitlines()
+    except FileNotFoundError:
+        return ""
+    except (OSError, UnicodeError) as error:
+        raise RuntimeError(
+            f"Could not read the ElevenLabs API key from {env_path}: {error}"
+        ) from error
+
+    dotenv_values = {}
+    for line in lines:
+        entry = line.strip()
+        if not entry or entry.startswith("#"):
+            continue
+        if entry.startswith("export "):
+            entry = entry[len("export "):].lstrip()
+        name, separator, value = entry.partition("=")
+        name = name.strip()
+        if not separator or name not in API_KEY_ENV_VARS:
+            continue
+        value = value.strip()
+        if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+            dotenv_values[name] = value[1:-1].strip()
+        else:
+            dotenv_values[name] = value.split(" #", 1)[0].strip()
+    for env_var in API_KEY_ENV_VARS:
+        if dotenv_values.get(env_var):
+            return dotenv_values[env_var]
+    return ""
 
 
 def _read_error(error):
@@ -72,9 +139,94 @@ def generate_speech(api_key, voice_id, text, output_path, timeout=120):
     )
     with _open(request, timeout) as response:
         audio = response.read()
+        response_headers = getattr(response, "headers", None)
+        raw_character_cost = (
+            response_headers.get("character-cost")
+            if response_headers is not None
+            else None
+        )
     if not audio:
         raise RuntimeError("ElevenLabs returned an empty audio file.")
+    try:
+        character_cost = int(raw_character_cost)
+    except (TypeError, ValueError):
+        character_cost = None
     path = Path(output_path)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_bytes(audio)
-    return path
+    return path, character_cost
+
+
+def generate_speech_with_pause(
+    api_key,
+    voice_id,
+    exercise_name,
+    narration,
+    language,
+    output_path,
+    timeout=120,
+):
+    name = exercise_name.strip()
+    text = narration.strip()
+    if language not in ("swedish", "english"):
+        raise ValueError(f"Unsupported speech language: {language}")
+    speech_parts = (name, text)
+    if not all(speech_parts):
+        raise ValueError("An exercise name and narration text are required.")
+
+    import numpy as np
+    from moviepy import AudioFileClip, concatenate_audioclips
+    from moviepy.audio.AudioClip import AudioClip
+
+    with tempfile.TemporaryDirectory(prefix="exercise-voice-") as temporary_directory:
+        audio_clips = []
+        character_costs = []
+        combined_clip = None
+        try:
+            for index, speech_text in enumerate(speech_parts):
+                segment_path = Path(temporary_directory) / f"segment_{index}.mp3"
+                _, character_cost = generate_speech(
+                    api_key,
+                    voice_id,
+                    speech_text,
+                    segment_path,
+                    timeout=timeout,
+                )
+                character_costs.append(character_cost)
+                speech_clip = AudioFileClip(str(segment_path))
+                audio_clips.append(speech_clip)
+                if index == 0:
+                    channels = speech_clip.nchannels
+
+                    def silence_frame(time, channels=channels):
+                        if np.isscalar(time):
+                            return np.zeros(channels)
+                        return np.zeros((len(time), channels))
+
+                    audio_clips.append(
+                        AudioClip(silence_frame, duration=1.0, fps=44100)
+                    )
+
+            combined_clip = concatenate_audioclips(audio_clips)
+            path = Path(output_path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            combined_clip.write_audiofile(
+                str(path),
+                fps=44100,
+                codec="libmp3lame",
+                logger=None,
+            )
+        finally:
+            try:
+                if combined_clip is not None:
+                    combined_clip.close()
+            finally:
+                for audio_clip in audio_clips:
+                    audio_clip.close()
+
+    total_character_cost = (
+        sum(character_costs)
+        if all(cost is not None for cost in character_costs)
+        else None
+    )
+    return path, total_character_cost

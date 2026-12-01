@@ -10,3 +10,11 @@ floorball_exercise.json
 # Generated render output and Python bytecode
 renders/
 __pycache__/
+.venv-packaging/
+build/
+dist/
+installer_build/
+installer_output/
+
+.env
+coacharn-5d339-firebase-adminsdk-vlui8-5534a3df2c.json

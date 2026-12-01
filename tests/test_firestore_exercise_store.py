@@ -1,0 +1,271 @@
+import types
+import unittest
+from unittest.mock import Mock, patch
+
+from firestore_exercise_store import (
+    delete_exercise,
+    get_exercise,
+    list_exercises,
+    save_exercise,
+)
+
+
+def mock_firestore(collection):
+    client = Mock()
+    client.collection.return_value = collection
+    query = Mock()
+    query.limit.return_value = query
+    query.stream.return_value = []
+    collection.where.return_value = query
+    return types.SimpleNamespace(), client
+
+
+class FirestoreExerciseStoreTests(unittest.TestCase):
+    def test_save_creates_document_and_stores_its_id(self):
+        document = types.SimpleNamespace(id="generated-id", set=Mock())
+        collection = Mock()
+        collection.document.return_value = document
+        app, client = mock_firestore(collection)
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+            "firestore_exercise_id": "",
+        }
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            result = save_exercise(exercise, "service-account.json", "bucket")
+
+        collection.document.assert_called_once_with()
+        document.set.assert_called_once_with(
+            {
+                **exercise,
+                "firestore_exercise_id": "generated-id",
+            },
+            merge=True,
+        )
+        self.assertEqual(result, "generated-id")
+        self.assertEqual(exercise["firestore_exercise_id"], "")
+        client.collection.assert_called_once_with("exerciseAnimator")
+
+    def test_save_overwrites_same_name_even_when_existing_id_differs(self):
+        document_reference = types.SimpleNamespace(
+            id="practice-id",
+            set=Mock(),
+        )
+        document_snapshot = types.SimpleNamespace(
+            id="practice-id",
+            reference=document_reference,
+        )
+        collection = Mock()
+        collection.document.return_value = document_reference
+        app, client = mock_firestore(collection)
+        collection.where.return_value.limit.return_value.stream.return_value = [
+            document_snapshot
+        ]
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+            "firestore_exercise_id": "stale-id",
+        }
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            result = save_exercise(exercise, "service-account.json", "bucket")
+
+        collection.document.assert_not_called()
+        collection.where.assert_called_once_with(
+            "exercise_name",
+            "==",
+            "Practice",
+        )
+        document_reference.set.assert_called_once_with(
+            {
+                **exercise,
+                "firestore_exercise_id": "practice-id",
+            },
+            merge=True,
+        )
+        self.assertEqual(result, "practice-id")
+
+    def test_save_ignores_id_when_no_exercise_with_that_name_exists(self):
+        document = types.SimpleNamespace(id="generated-id", set=Mock())
+        collection = Mock()
+        collection.document.return_value = document
+        app, client = mock_firestore(collection)
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+            "firestore_exercise_id": "stale-id",
+        }
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            result = save_exercise(exercise, "service-account.json", "bucket")
+
+        collection.document.assert_called_once_with()
+        document.set.assert_called_once_with(
+            {
+                **exercise,
+                "firestore_exercise_id": "generated-id",
+            },
+            merge=True,
+        )
+        self.assertEqual(result, "generated-id")
+
+    def test_save_can_target_a_different_collection(self):
+        document = types.SimpleNamespace(id="web-id", set=Mock())
+        collection = Mock()
+        collection.document.return_value = document
+        app, client = mock_firestore(collection)
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Web practice",
+        }
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            result = save_exercise(
+                exercise,
+                "service-account.json",
+                "bucket",
+                collection_name="webDrawnExercises",
+            )
+
+        client.collection.assert_called_once_with("webDrawnExercises")
+        self.assertEqual(result, "web-id")
+
+    def test_get_returns_exercise_with_its_document_id(self):
+        document = types.SimpleNamespace(
+            exists=True,
+            id="web-id",
+            to_dict=lambda: {
+                "format": "floorball-exercise",
+                "exercise_name": "Web practice",
+            },
+        )
+        collection = Mock()
+        collection.document.return_value.get.return_value = document
+        app, client = mock_firestore(collection)
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            exercise = get_exercise(
+                "web-id",
+                "service-account.json",
+                "bucket",
+                collection_name="webDrawnExercises",
+            )
+
+        collection.document.assert_called_once_with("web-id")
+        client.collection.assert_called_once_with("webDrawnExercises")
+        self.assertEqual(exercise["firestore_exercise_id"], "web-id")
+
+    def test_save_rejects_multiple_same_named_exercises(self):
+        collection = Mock()
+        app, client = mock_firestore(collection)
+        collection.where.return_value.limit.return_value.stream.return_value = [
+            types.SimpleNamespace(id="practice-id"),
+            types.SimpleNamespace(id="another-practice-id"),
+        ]
+        exercise = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+            "firestore_exercise_id": "",
+        }
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            with self.assertRaisesRegex(ValueError, "Multiple Firestore exercises"):
+                save_exercise(exercise, "service-account.json", "bucket")
+
+        collection.document.assert_not_called()
+
+    def test_list_returns_exercises_with_document_ids_and_ignores_other_docs(self):
+        practice = Mock()
+        practice.id = "practice-id"
+        practice.to_dict.return_value = {
+            "format": "floorball-exercise",
+            "exercise_name": "Practice",
+        }
+        unrelated = Mock()
+        unrelated.id = "video-metadata"
+        unrelated.to_dict.return_value = {"videoUrlSwedish": "https://example.invalid"}
+        collection = Mock()
+        collection.stream.return_value = [unrelated, practice]
+        app, client = mock_firestore(collection)
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            exercises = list_exercises("service-account.json", "bucket")
+
+        self.assertEqual(
+            exercises,
+            [
+                (
+                    "practice-id",
+                    {
+                        "format": "floorball-exercise",
+                        "exercise_name": "Practice",
+                        "firestore_exercise_id": "practice-id",
+                    },
+                ),
+            ],
+        )
+
+    def test_delete_requires_a_single_document_id(self):
+        collection = Mock()
+        app, client = mock_firestore(collection)
+
+        with patch(
+            "firestore_exercise_store.get_firebase_app",
+            return_value=(None, app),
+        ), patch(
+            "firestore_exercise_store.firestore.client",
+            return_value=client,
+        ):
+            delete_exercise("practice-id", "service-account.json", "bucket")
+
+        collection.document.assert_called_once_with("practice-id")
+        collection.document.return_value.delete.assert_called_once_with()
+        with self.assertRaisesRegex(ValueError, "document ID"):
+            delete_exercise("invalid/id", "service-account.json", "bucket")
+
+
+if __name__ == "__main__":
+    unittest.main()

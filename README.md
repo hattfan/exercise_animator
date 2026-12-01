@@ -40,8 +40,11 @@ assignments infer them from their dribble, pass, and shot movements when loaded.
 `tests/fixtures/test_sequence.json` stores the R1/coach/goalkeeper test setup and its six
 manually timed movements. In the sketch app, choose **Load JSON** in the
 Render / export panel and open this file to restore the setup without redrawing.
-Choose **Save exercise** from the File menu to save the current sketch in
-`exercise_json/` using its exercise name; it will then appear under **Load exercise**.
+Choose **Save exercise** in the File menu to save the current sketch to the
+`exerciseAnimator` collection. Saving an existing exercise updates it rather
+than creating a duplicate with the same name. Use the Firestore load and delete
+menus to manage saved sketches. Bundled examples remain available locally, and
+**Export exercise JSON...** creates a local JSON file.
 
 ## Rendering and exercise video
 
@@ -65,6 +68,10 @@ logo outro. Audio remains at its original speed. Without voice-over, music
 plays throughout; with voice-over, the narration plays first and music follows
 it through the end card. The final MP4 uses the exercise name and is saved with
 the camera clips in a timestamped folder under `renders/`.
+**Create overview GIF** renders only `OverviewCamera`, keeps player labels on
+for the full exercise, and doubles the floorball size only for the GIF. It
+skips the video pause holds, loops continuously at 12 fps, and is capped at
+800 pixels wide.
 
 ## Local AI movement suggestions
 
@@ -78,3 +85,33 @@ Keep Ollama running, open the sketch app, and choose **Create from prompt** in
 the **Exercise data** panel. Suggestions are generated locally through
 `http://127.0.0.1:11434`; review them in the dialog before adding them to the
 timeline. No cloud model or API token is used.
+
+## Windows installer
+
+On the build computer, install Python 3, Blender, and Inno Setup 6, then run:
+
+```powershell
+.\build-installer.ps1
+```
+
+The version in `app_version.txt` determines the installer filename. To publish
+an update, increment it, build with the script, and create a GitHub Release
+tagged `v<version>` with the generated installer attached unchanged. The asset
+must be named `ExerciseAnimator-Setup-<version>.exe`. The installed app checks
+GitHub for releases once per day and asks before downloading and launching a
+new installer. **Help → Check for updates** starts a check immediately.
+Users of earlier builds without the updater need to install version 1.0.1
+manually once; later versions can be offered from inside the app.
+
+The installer bundles the Python runtime, so users do not need Python
+installed. Blender is used only on the build computer to pack the template; it
+is not included in the installer, so users must install Blender separately to
+render.
+Renders, voices, and saved exercise JSON files are kept under
+`%LOCALAPPDATA%\ExerciseAnimator`; existing local exercises are preserved when
+the app is updated or uninstalled. Installers do not bundle local exercise files.
+User-saved exercises are stored in the Firestore `exerciseAnimator` collection.
+Firestore features look for the service-account JSON beside
+`ExerciseAnimator.exe` in the installation directory, for example
+`%LOCALAPPDATA%\Programs\ExerciseAnimator\coacharn-5d339-firebase-adminsdk-vlui8-5534a3df2c.json`.
+The key is intentionally not included in the installer.
