@@ -15,6 +15,7 @@ blender_sessions/
 exercise_json/
 exercise_json_old/
 voices/
+voice/
 .venv-packaging/
 build/
 dist/
