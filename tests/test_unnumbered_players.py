@@ -59,7 +59,7 @@ class UnnumberedPlayerTests(unittest.TestCase):
                 self.assertEqual(player["team"], team)
                 self.assertEqual(player["id"], team + "U1")
                 self.assertFalse(player["numbered"])
-                self.assertEqual(FloorballSketch._player_label(player), team)
+                self.assertEqual(FloorballSketch._player_label(player), team + "U1")
                 self.assertEqual(
                     sketch._player_color(player["id"]),
                     {"R": "#d94a4a", "B": "#4d8fe0", "Y": "#e0b400"}[team],

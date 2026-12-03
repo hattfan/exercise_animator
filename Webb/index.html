@@ -1,0 +1,344 @@
+<!doctype html>
+<html lang="sv">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Exercise Animator | Övningsbyggare</title>
+  <link rel="stylesheet" href="/style.css">
+</head>
+<body>
+  <main>
+    <section class="workspace">
+      <aside class="tool-panel side-panel" aria-label="Övningsverktyg">
+        <div class="brand-header">
+          <div class="brand-logo">
+            <img src="/Coachen_logo_green_black.png" alt="Coachen">
+          </div>
+          <button id="themeToggle" class="theme-toggle" type="button" aria-label="Byt till mörkt läge" title="Byt till mörkt läge">
+            <svg class="theme-icon-moon" viewBox="0 0 24 24" aria-hidden="true"><path d="M20.2 15.1A8.5 8.5 0 0 1 8.9 3.8 8.5 8.5 0 1 0 20.2 15.1Z"/></svg>
+            <svg class="theme-icon-sun" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2m0 16v2M4.93 4.93l1.42 1.42m11.3 11.3 1.42 1.42M2 12h2m16 0h2M4.93 19.07l1.42-1.42m11.3-11.3 1.42-1.42"/></svg>
+            <span>Mörkt läge</span>
+          </button>
+        </div>
+        <label class="editor-field-label" for="exerciseName">Övningens namn</label>
+        <input id="exerciseName" class="editor-field-control" type="text" placeholder="Ny övning" maxlength="120">
+        <label class="editor-field-label" for="goalPlacement">Standardmål</label>
+        <select id="goalPlacement" class="editor-field-control">
+          <option value="both" selected>Två mål</option>
+          <option value="none">Inga mål</option>
+          <option value="left">Vänster mål</option>
+          <option value="right">Höger mål</option>
+        </select>
+        <div class="exercise-storage-actions" role="group" aria-label="Spara och öppna övningar">
+          <button id="saveWebExercise" type="button" class="movement-type" aria-label="Spara övning" title="Spara övning">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h13l3 3v13H4zM8 4v6h8V4M8 20v-6h8v6"/></svg>
+            <span>Spara</span>
+          </button>
+          <button id="openWebExercises" type="button" class="movement-type" aria-label="Öppna sparad övning" title="Öppna sparad övning">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h7l2 2h9v11H3zM12 14h5m0 0-2-2m2 2-2 2"/></svg>
+            <span>Öppna</span>
+          </button>
+        </div>
+        <div class="history-actions" role="group" aria-label="Redigeringshistorik">
+          <button id="undoAction" type="button" class="movement-type" disabled title="Ångra (Ctrl+Z)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M9 10 5 6l4-4M5 6h8a6 6 0 0 1 0 12h-2"/></svg>
+            <span>Ångra</span>
+          </button>
+          <button id="redoAction" type="button" class="movement-type" disabled title="Gör om (Ctrl+Y)">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m15 10 4-4-4-4m4 4h-8a6 6 0 0 0 0 12h2"/></svg>
+            <span>Gör om</span>
+          </button>
+        </div>
+        <p id="exerciseStorageStatus" class="small-note storage-status" role="status" aria-live="polite"></p>
+
+        <div class="rink-toolbar" aria-label="Ritverktyg">
+          <div class="tool-group" aria-label="Arbetsläge">
+            <h3 class="tool-group-title">Arbetsläge</h3>
+            <button class="tool active" data-tool="select" aria-pressed="true" title="Markera och flytta">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="m5 3 13 10-6 .8-3.3 5.2L5 3Z"/></svg>
+              <span>Markera</span>
+            </button>
+            <button class="tool" data-tool="draw" aria-pressed="false" title="Rita en rörelse">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18c4-9 9-9 14-4M14 10l4 4-5 1"/></svg>
+              <span>Rörelse</span>
+            </button>
+            <button type="button" class="tool" data-tool="placeText" aria-pressed="false" title="Skriv text och placera den på planen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 5h16M12 5v14M8 19h8"/></svg>
+              <span>Text</span>
+            </button>
+          </div>
+          <div class="tool-group" aria-label="Spelare, tränare och målvakter">
+            <h3 class="tool-group-title">Spelare och tränare</h3>
+            <div class="team-player-tool">
+              <button type="button" class="tool team-red" title="Välj en röd spelare i listan">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg>
+                <span>R</span>
+              </button>
+              <div class="team-player-options" aria-label="Välj röd spelare">
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R1" aria-pressed="false" title="Placera R1">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R1</span>
+                </button>
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R2" aria-pressed="false" title="Placera R2">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R2</span>
+                </button>
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R3" aria-pressed="false" title="Placera R3">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R3</span>
+                </button>
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R4" aria-pressed="false" title="Placera R4">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R4</span>
+                </button>
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R5" aria-pressed="false" title="Placera R5">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R5</span>
+                </button>
+                <button type="button" class="tool team-red player-number-option" data-tool="add_R" aria-pressed="false" title="Placera nästa röda spelare">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>R</span>
+                </button>
+              </div>
+            </div>
+            <div class="team-player-tool">
+              <button type="button" class="tool team-blue" title="Välj en blå spelare i listan">
+                <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg>
+                <span>B</span>
+              </button>
+              <div class="team-player-options" aria-label="Välj blå spelare">
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B" aria-pressed="false" title="Placera nästa blå spelare">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B</span>
+                </button>
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B1" aria-pressed="false" title="Placera B1">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B1</span>
+                </button>
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B2" aria-pressed="false" title="Placera B2">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B2</span>
+                </button>
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B3" aria-pressed="false" title="Placera B3">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B3</span>
+                </button>
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B4" aria-pressed="false" title="Placera B4">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B4</span>
+                </button>
+                <button type="button" class="tool team-blue player-number-option" data-tool="add_B5" aria-pressed="false" title="Placera B5">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8"/><path d="M9 12h6"/></svg><span>B5</span>
+                </button>
+              </div>
+            </div>
+            <button class="tool" data-tool="add_C" aria-pressed="false" title="Placera tränare">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="8" r="3"/><path d="M5 20c.5-4 3-6 7-6s6.5 2 7 6"/></svg>
+              <span>Tränare</span>
+            </button>
+            <button class="tool team-red" data-tool="add_GKR" aria-pressed="false" title="Placera röd målvakt">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path class="goalkeeper-shape" d="M5.16 8.58Q5.54 3.64 12 3.26q6.46.38 6.84 5.32l-.47 5.13q-1.14 4.75-6.37 5.32-5.23-.57-6.37-5.32z"/>
+                <text class="goalkeeper-label" x="12" y="12.8">GK</text>
+              </svg>
+              <span>Röd mv</span>
+            </button>
+            <button class="tool team-blue" data-tool="add_GKB" aria-pressed="false" title="Placera blå målvakt">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path class="goalkeeper-shape" d="M5.16 8.58Q5.54 3.64 12 3.26q6.46.38 6.84 5.32l-.47 5.13q-1.14 4.75-6.37 5.32-5.23-.57-6.37-5.32z"/>
+                <text class="goalkeeper-label" x="12" y="12.8">GK</text>
+              </svg>
+              <span>Blå mv</span>
+            </button>
+          </div>
+          <div class="tool-group" aria-label="Utrustning">
+            <h3 class="tool-group-title">Utrustning</h3>
+            <div class="team-player-tool equipment-tool">
+              <button type="button" class="tool" title="Välj boll eller bollhög">
+                <svg viewBox="0 0 24 24" aria-hidden="true">
+                  <circle cx="8" cy="15" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                  <circle cx="16" cy="15" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                  <circle cx="12" cy="7" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                </svg>
+                <span>Bollar</span>
+              </button>
+              <div class="team-player-options" role="group" aria-label="Välj bolltyp">
+                <button type="button" class="tool equipment-option" data-tool="add_BALL" aria-pressed="false" title="Placera boll">
+                  <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="8" fill="#f0529c" stroke="#81264f" stroke-width="1.5"/><circle cx="10" cy="10" r="1" fill="#81264f" stroke="none"/><circle cx="14" cy="11" r="1" fill="#81264f" stroke="none"/><circle cx="11" cy="14" r="1" fill="#81264f" stroke="none"/><circle cx="15" cy="14" r="1" fill="#81264f" stroke="none"/></svg>
+                  <span>Boll</span>
+                </button>
+                <button type="button" class="tool equipment-option" data-tool="add_BALL_PILE" aria-pressed="false" title="Placera en bollhög">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="8" cy="15" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                    <circle cx="16" cy="15" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                    <circle cx="12" cy="7" r="4.5" fill="#f0529c" stroke="#81264f" stroke-width="1.2"/>
+                  </svg>
+                  <span>Bollhög</span>
+                </button>
+              </div>
+            </div>
+            <button class="tool" data-tool="add_CONE" aria-pressed="false" title="Placera kon">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4.5 19h15l-1.2-2H5.7l-1.2 2Z" fill="#dc6b27" stroke="#984419" stroke-width="1.2" stroke-linejoin="round"/>
+                <path d="m8 16 2.8-10h2.4L16 16H8Z" fill="#f0782e" stroke="#984419" stroke-width="1.2" stroke-linejoin="round"/>
+                <path d="m9.1 12h5.8l-.6-2h-4.6l-.6 2Z" fill="#fff" stroke="#e1e4e8" stroke-width=".5"/>
+              </svg>
+              <span>Kon</span>
+            </button>
+            <button class="tool" data-tool="coneLine" aria-pressed="false" title="Placera en rak linje av koner">
+              <svg viewBox="0 0 24 24" aria-hidden="true">
+                <circle cx="5" cy="12" r="2" fill="#ed782e"/>
+                <circle cx="10" cy="12" r="2" fill="#ed782e"/>
+                <circle cx="15" cy="12" r="2" fill="#ed782e"/>
+                <circle cx="20" cy="12" r="2" fill="#ed782e"/>
+              </svg>
+              <span>Konlinje</span>
+            </button>
+            <button class="tool" data-tool="add_SMALL_GOAL" aria-pressed="false" title="Placera ett småmål">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 4v16M5 4h14M5 20h14" fill="none" stroke="#e1e4e8" stroke-width="2.5"/><path d="M19 4v16" fill="none" stroke="#cf302a" stroke-width="2.5"/><path d="M8 5v14m4-14v14m4-14v14M6 9h12m-12 5h12" fill="none" stroke="#a8bacb" stroke-width=".8"/></svg>
+              <span>Småmål</span>
+            </button>
+            <button class="tool" data-tool="add_CUSTOM_GOAL" aria-pressed="false" title="Placera ett extra mål på planen">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4v16M4 4h16M4 20h16" fill="none" stroke="#d9dce0" stroke-width="2.5"/><path d="M20 4v16" fill="none" stroke="#cf302a" stroke-width="2.5"/><path d="M8 5v14m4-14v14m4-14v14M5 9h14m-14 5h14" fill="none" stroke="#a8bacb" stroke-width=".8"/></svg>
+              <span>Placera mål</span>
+            </button>
+          </div>
+        </div>
+
+        <div class="movement-toolbar">
+          <h3 class="tool-group-title">Rörelser</h3>
+          <div class="movement-types" role="group" aria-label="Välj rörelsetyp">
+            <button type="button" class="movement-type active" data-movement-type="RUN" aria-pressed="true" title="Löpning">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 18c4-9 9-9 14-4M14 10l4 4-5 1"/></svg>
+              <span>Löpning</span>
+            </button>
+            <button type="button" class="movement-type" data-movement-type="DRIBBLE" aria-pressed="false" title="Driva boll">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17c3-7 6-7 9-2s5 5 7-1"/><circle cx="7" cy="8" r="2"/><circle cx="17" cy="17" r="2"/></svg>
+              <span>Driva boll</span>
+            </button>
+            <button type="button" class="movement-type" data-movement-type="PASS" aria-pressed="false" title="Passning">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h13M13 7l5 5-5 5"/><circle cx="5" cy="12" r="2"/></svg>
+              <span>Passning</span>
+            </button>
+            <button type="button" class="movement-type" data-movement-type="SHOT" aria-pressed="false" title="Skott">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 12h12M12 7l5 5-5 5"/><path d="M19 6v12"/></svg>
+              <span>Skott</span>
+            </button>
+            <button type="button" class="movement-type" data-movement-type="BACKRUN" aria-pressed="false" title="Baklängeslöpning">
+              <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M20 17c-4-9-9-9-14-4M10 10l-4 4 5 1"/></svg>
+              <span>Baklänges</span>
+            </button>
+          </div>
+          <span class="toolbar-tip">Dra från spelaren som ska röra sig</span>
+        </div>
+      </aside>
+
+      <div class="rink-column">
+        <div class="rink-frame">
+          <canvas id="rink" width="1000" height="500" aria-label="Ritplan för innebandyövning"></canvas>
+          <div id="playerBallActions" class="player-ball-actions" hidden role="group" aria-label="Bollåtgärder för markerad spelare">
+            <strong id="ballActionPlayerLabel"></strong>
+            <button type="button" class="movement-type" id="assignBallFromStart" title="Tilldela spelaren en boll från övningens början">
+              <span>Boll från start</span>
+            </button>
+            <button type="button" class="movement-type" id="assignBallNow" title="Tilldela spelaren en boll vid aktuell bildruta">
+              <span>Boll nu</span>
+            </button>
+          </div>
+        </div>
+        <div class="hint" id="canvasHint">
+          Standardmål kan flyttas och roteras. Välj Placera mål för att lägga till ett extra mål.
+        </div>
+      </div>
+    </section>
+
+    <dialog id="textDialog" class="text-dialog">
+      <form id="textForm">
+        <h2>Lägg till text</h2>
+        <label class="field-label" for="textContent">Text i övningen</label>
+        <textarea id="textContent" rows="4" maxlength="240" required placeholder="Skriv texten…"></textarea>
+        <p class="small-note">Efteråt klickar du på planen där texten ska visas.</p>
+        <div class="text-dialog-actions">
+          <button type="button" class="movement-type" id="cancelText">Avbryt</button>
+          <button type="submit" class="movement-type active">Välj plats</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="coneLineDialog" class="text-dialog">
+      <div class="cone-line-dialog-content">
+        <h2>Välj konlinjens längd</h2>
+        <p>Hel linje följer hela rinkens bredd eller höjd. Halv linje följer halva dimensionen.</p>
+        <div class="text-dialog-actions">
+          <button type="button" class="movement-type" data-cone-line-span="full">Planbredd · 10 koner</button>
+          <button type="button" class="movement-type" data-cone-line-span="half">½ planbredd · 5 koner</button>
+          <button type="button" class="movement-type" id="cancelConeLine">Avbryt</button>
+        </div>
+      </div>
+    </dialog>
+
+    <dialog id="passDialog" class="text-dialog">
+      <form id="passForm">
+        <h2>Ställ in passning</h2>
+        <label class="field-label" for="passSource">Passare</label>
+        <select id="passSource" required>
+          <option value="">Välj passare</option>
+        </select>
+        <label class="field-label" for="passReceiver">Mottagare</label>
+        <select id="passReceiver" required>
+          <option value="">Välj mottagare</option>
+        </select>
+        <p id="passDialogHint" class="small-note" role="status" aria-live="polite"></p>
+        <p class="small-note">En rak passning mellan spelare läggs till direkt. För att passa till en yta, dra från passaren.</p>
+        <div class="text-dialog-actions">
+          <button type="button" class="movement-type" id="cancelPass">Avbryt</button>
+          <button type="button" class="movement-type" id="passToArea">Passa till yta</button>
+          <button type="submit" class="movement-type active">Lägg till passning</button>
+        </div>
+      </form>
+    </dialog>
+
+    <dialog id="savedExercisesDialog" class="text-dialog">
+      <div class="saved-exercises-dialog">
+        <h2>Öppna sparad övning</h2>
+        <p class="small-note">Välj en övning från Firestore.</p>
+        <div id="savedExercisesList" class="saved-exercises-list"></div>
+        <div class="text-dialog-actions">
+          <button id="closeSavedExercises" type="button" class="movement-type">Stäng</button>
+        </div>
+      </div>
+    </dialog>
+
+    <section class="timeline-panel">
+      <div class="timeline-heading">
+        <div>
+          <h2>Tidslinje</h2>
+          <p>Dra markören för att välja bildruta. Dra ett block för att flytta det eller ändra längd. Space spelar eller pausar. Ctrl+Z ångrar, Ctrl+Y gör om.</p>
+        </div>
+        <div class="timeline-actions">
+          <button id="startMovementAtPlayhead" type="button" class="movement-type active" aria-pressed="true" title="Starta nya rörelser direkt vid playhead">
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M3 6h18M3 12h18M3 18h18M9 3v18M6 6l3-3 3 3"/>
+            </svg>
+            <span>Start vid playhead</span>
+            <svg viewBox="0 0 24 24" aria-hidden="true">
+              <circle cx="12" cy="12" r="9"/>
+              <path id="startMovementAtPlayheadCheck" d="m7.5 12 3 3 6-6"/>
+            </svg>
+          </button>
+          <button id="playTimeline" type="button" class="movement-type" aria-label="Spela tidslinjen" title="Spela eller pausa (Space)" aria-pressed="false">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path id="playTimelineIcon" d="M8 5v14l11-7z"/></svg>
+            <span>Spela</span>
+          </button>
+          <button id="stopTimeline" type="button" class="movement-type" title="Stoppa och gå till början">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6h12v12H6z"/></svg>
+            <span>Stopp</span>
+          </button>
+          <button id="deleteSelected" type="button" class="movement-type" title="Ta bort markerat objekt">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 7h16M9 7V4h6v3m-9 0 1 13h10l1-13M10 11v5m4-5v5"/></svg>
+            <span>Ta bort markerat</span>
+          </button>
+        </div>
+      </div>
+      <div id="timelineViewport" class="timeline-viewport">
+        <div id="timeline" class="timeline"></div>
+      </div>
+    </section>
+  </main>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-app-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-auth-compat.js"></script>
+  <script src="https://www.gstatic.com/firebasejs/10.12.2/firebase-firestore-compat.js"></script>
+  <script src="/firebase-config.js"></script>
+  <script src="/firestore-storage.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

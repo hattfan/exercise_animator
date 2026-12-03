@@ -1,0 +1,38 @@
+rules_version = '2';
+
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isAllowedWebExerciseUser() {
+      return request.auth != null
+        && (
+          request.auth.token.firebase.sign_in_provider == 'anonymous'
+          || (
+            request.auth.token.firebase.sign_in_provider == 'google.com'
+            && request.auth.token.email_verified == true
+          )
+        );
+    }
+
+    match /exercises/{exerciseId} {
+      allow read: if true;
+      allow write: if false;
+    }
+
+    match /webDrawnExercises/{exerciseId} {
+      allow read: if isAllowedWebExerciseUser();
+      allow create, update: if isAllowedWebExerciseUser()
+        && request.resource.data.format == 'floorball-exercise'
+        && request.resource.data.exercise_name is string
+        && request.resource.data.firestore_exercise_id == exerciseId;
+      allow delete: if false;
+    }
+
+    match /{collectionName}/{document=**} {
+      allow read, write: if collectionName != 'exercises'
+        && collectionName != 'webDrawnExercises'
+        && collectionName != 'surveyResponses'
+        && collectionName != 'surveyUnsubscribeTokens'
+        && collectionName != 'surveyEmailSuppressions';
+    }
+  }
+}

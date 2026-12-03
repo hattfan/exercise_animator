@@ -49,7 +49,12 @@ class GoalPlacementExportTests(unittest.TestCase):
                 sketch.goal_placement_var = FakeVariable(label)
                 sketch.show_movement_numbers_var = FakeVariable(True)
                 sketch.exercise_name_var = FakeVariable("Exercise")
+                sketch.exercise_name_swedish_var = FakeVariable("")
+                sketch.exercise_name_english_var = FakeVariable("")
+                sketch.firestore_exercise_id_var = FakeVariable("")
                 sketch.voice_audio_var = FakeVariable("")
+                sketch.voice_audio_swedish_var = FakeVariable("")
+                sketch.voice_audio_english_var = FakeVariable("")
                 sketch.voice_intro_var = FakeVariable("")
                 sketch.voice_audio_text_source = ""
                 sketch.voice_audio_text_english = ""
