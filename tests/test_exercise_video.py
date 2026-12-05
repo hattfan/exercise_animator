@@ -786,6 +786,33 @@ class ExerciseVideoTests(unittest.TestCase):
             ["top_right", "bottom_left"],
         )
 
+    def test_current_gif_area_is_persisted_for_a_saved_exercise(self):
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            exercise_directory = Path(temporary_directory)
+            exercise_path = exercise_directory / "Practice.json"
+            exercise_path.write_text(
+                json.dumps({"format": "floorball-exercise"}),
+                encoding="utf-8",
+            )
+            sketch = FloorballSketch.__new__(FloorballSketch)
+            sketch._loaded_exercise_json_path = exercise_path
+            sketch.gif_selected_quadrants = None
+            sketch._mark_exercise_saved = Mock()
+
+            with patch("floorball_sketch.EXERCISE_JSON_DIR", exercise_directory):
+                sketch._set_current_gif_area(("bottom_right", "top_left"))
+                saved_area = sketch._saved_exercise_gif_area(exercise_path)
+
+            saved_exercise = json.loads(exercise_path.read_text(encoding="utf-8"))
+
+        self.assertEqual(saved_area, ("top_left", "bottom_right"))
+        self.assertEqual(sketch.gif_selected_quadrants, saved_area)
+        self.assertEqual(
+            saved_exercise["gif_selected_quadrants"],
+            ["top_left", "bottom_right"],
+        )
+        sketch._mark_exercise_saved.assert_called_once_with()
+
     def test_video_queue_renders_gif_after_each_video_pair(self):
         queue_item = {
             "name": "Saved practice",

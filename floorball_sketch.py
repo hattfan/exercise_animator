@@ -999,6 +999,7 @@ class FloorballSketch:
         self.exercise_video_paths = {"swedish": "", "english": ""}
         self._loaded_exercise_json_path = None
         self.exercise_completed = False
+        self.gif_selected_quadrants = None
         self._latest_render_firestore_id = ""
         self._firebase_uploading = False
         self._firestore_exercise_saving = False
@@ -3349,6 +3350,7 @@ class FloorballSketch:
             self.exercise_completed = completed
 
     def _set_saved_exercise_gif_area(self, path, selected_quadrants):
+        path = Path(path)
         _gif_court_crop_bounds(selected_quadrants)
         selected_set = set(selected_quadrants)
         normalized_quadrants = [
@@ -3360,6 +3362,27 @@ class FloorballSketch:
             path,
             {"gif_selected_quadrants": normalized_quadrants},
         )
+        loaded_path = getattr(self, "_loaded_exercise_json_path", None)
+        if loaded_path and Path(loaded_path).resolve() == path.resolve():
+            self.gif_selected_quadrants = tuple(normalized_quadrants)
+            self._mark_exercise_saved()
+
+    def _set_current_gif_area(self, selected_quadrants):
+        _gif_court_crop_bounds(selected_quadrants)
+        selected_set = set(selected_quadrants)
+        normalized_quadrants = tuple(
+            quadrant
+            for quadrant in GIF_COURT_QUADRANTS
+            if quadrant in selected_set
+        )
+        loaded_path = getattr(self, "_loaded_exercise_json_path", None)
+        if (
+            loaded_path
+            and Path(loaded_path).resolve().parent == EXERCISE_JSON_DIR.resolve()
+        ):
+            self._set_saved_exercise_gif_area(loaded_path, normalized_quadrants)
+        else:
+            self.gif_selected_quadrants = normalized_quadrants
 
     def _prepare_video_queue_item(self, path):
         path = Path(path)
@@ -5296,6 +5319,7 @@ class FloorballSketch:
         self.firestore_exercise_id_var.set("")
         self.exercise_video_paths = {"swedish": "", "english": ""}
         self._loaded_exercise_json_path = None
+        self.gif_selected_quadrants = None
         self._latest_render_firestore_id = ""
         self._update_firebase_upload_menu_state()
         self.voice_audio_var.set("")
@@ -5657,6 +5681,7 @@ class FloorballSketch:
         self.exercise_video_paths = {"swedish": "", "english": ""}
         self._loaded_exercise_json_path = None
         self.exercise_completed = False
+        self.gif_selected_quadrants = None
         self._latest_render_firestore_id = ""
         self._update_firebase_upload_menu_state()
         self.goal_placement_var.set("None")
@@ -11300,6 +11325,7 @@ class FloorballSketch:
         self._firestore_exercise_saving = False
         self.firestore_exercise_id_var.set(document_id)
         self._loaded_exercise_json_path = None
+        self.gif_selected_quadrants = None
         self._latest_render_firestore_id = document_id
         if saved_snapshot is not None:
             saved_data = json.loads(saved_snapshot)
@@ -11586,7 +11612,7 @@ class FloorballSketch:
             ):
                 exported_move["ball_id"] = move["ball_id"]
             movements.append(exported_move)
-        return {
+        exercise = {
             "format": "floorball-exercise",
             "version": TIMELINE_SCALE_VERSION,
             "fps": FRAME_RATE,
@@ -11646,6 +11672,10 @@ class FloorballSketch:
             "pause_intervals": getattr(self, "pause_intervals", []),
             "show_movement_numbers": self.show_movement_numbers_var.get(),
         }
+        selected_quadrants = getattr(self, "gif_selected_quadrants", None)
+        if selected_quadrants:
+            exercise["gif_selected_quadrants"] = list(selected_quadrants)
+        return exercise
 
     def _write_exercise(self, path, image_movement_selection=None):
         exercise = self._exercise_data()
@@ -11789,6 +11819,20 @@ class FloorballSketch:
             )
             if not isinstance(label_intro_delay_applied, bool):
                 raise ValueError("The exercise contains an invalid label intro delay setting.")
+            gif_selected_quadrants = exercise.get("gif_selected_quadrants")
+            if gif_selected_quadrants is not None:
+                if not isinstance(gif_selected_quadrants, list):
+                    raise ValueError("The exercise contains an invalid GIF area.")
+                try:
+                    _gif_court_crop_bounds(gif_selected_quadrants)
+                except (TypeError, ValueError) as error:
+                    raise ValueError("The exercise contains an invalid GIF area.") from error
+                selected_gif_quadrants = set(gif_selected_quadrants)
+                gif_selected_quadrants = tuple(
+                    quadrant
+                    for quadrant in GIF_COURT_QUADRANTS
+                    if quadrant in selected_gif_quadrants
+                )
             pause_intervals = exercise.get("pause_intervals", [])
             if not isinstance(pause_intervals, list) or any(
                 not isinstance(pause, dict)
@@ -11981,6 +12025,7 @@ class FloorballSketch:
         )
         self.exercise_name_var.set(exercise.get("exercise_name", "Floorball exercise"))
         self.exercise_completed = exercise.get("exercise_completed", False) is True
+        self.gif_selected_quadrants = gif_selected_quadrants
         self.exercise_name_swedish_var.set(
             exercise.get("exercise_name_swedish", "")
         )
@@ -12266,6 +12311,12 @@ class FloorballSketch:
             wraplength=700,
         ).pack(anchor="w", pady=(0, 8))
 
+        if initial_selected_quadrants is None and on_select is None:
+            initial_selected_quadrants = getattr(
+                self,
+                "gif_selected_quadrants",
+                None,
+            )
         if initial_selected_quadrants is None:
             selected_quadrants = set(GIF_COURT_QUADRANTS)
         else:
@@ -12410,10 +12461,26 @@ class FloorballSketch:
                 for quadrant in GIF_COURT_QUADRANTS
                 if quadrant in selected_quadrants
             )
-            dialog.destroy()
             if on_select is not None:
+                dialog.destroy()
                 on_select(selected)
             else:
+                try:
+                    self._set_current_gif_area(selected)
+                except (
+                    OSError,
+                    UnicodeError,
+                    json.JSONDecodeError,
+                    TypeError,
+                    ValueError,
+                ) as error:
+                    messagebox.showerror(
+                        APP_TITLE,
+                        f"Could not save the selected GIF area:\n{error}",
+                        parent=self.root,
+                    )
+                    return
+                dialog.destroy()
                 self._launch_blender(
                     render_mode="gif",
                     gif_selected_quadrants=selected,

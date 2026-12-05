@@ -3233,7 +3233,8 @@ def apply_exercise(
     if ball_template is not None and balls:
         remove_generated_tracks(ball_template)
         scene.frame_set(scene.frame_current)
-        ball_template.scale *= BALL_DISPLAY_SCALE
+        if render_mode == "gif":
+            ball_template.scale *= BALL_DISPLAY_SCALE
         ball_objects = [ball_template]
         ball_objects.extend(
             duplicate_ball(ball_template, ball_record["id"])

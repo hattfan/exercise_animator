@@ -228,6 +228,7 @@ class ExerciseSaveTests(unittest.TestCase):
         sketch.label_intro_duration_seconds = 3.0
         sketch.label_intro_delay_applied = True
         sketch.pause_intervals = []
+        sketch.gif_selected_quadrants = ("top_right",)
 
         with tempfile.TemporaryDirectory() as temporary_directory:
             voices_directory = Path(temporary_directory) / "voices"
@@ -244,6 +245,7 @@ class ExerciseSaveTests(unittest.TestCase):
                 exercise = sketch._exercise_data()
 
         self.assertEqual(exercise["video_text_overlays"], sketch.video_text_overlays)
+        self.assertEqual(exercise["gif_selected_quadrants"], ["top_right"])
         self.assertEqual(exercise["queues"][0]["player_count"], 1)
         self.assertEqual(exercise["movements"][0]["ball_id"], "Ball2")
         self.assertTrue(exercise["movements"][0]["transfer_ball"])
