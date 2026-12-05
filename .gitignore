@@ -19,6 +19,7 @@ voice/
 .venv-packaging/
 build/
 dist/
+dist-no-template/
 installer_build/
 installer_output/
 
