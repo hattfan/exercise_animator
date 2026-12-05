@@ -1,3 +1,4 @@
+import os
 from pathlib import Path
 
 from PyInstaller.utils.hooks import collect_all
@@ -5,8 +6,9 @@ from PyInstaller.utils.hooks import collect_all
 
 ROOT = Path(SPECPATH)
 PACKED_TEMPLATE = ROOT / "installer_build" / "template.blend"
+INCLUDE_TEMPLATE = os.environ.get("EXERCISE_ANIMATOR_NO_TEMPLATE") != "1"
 
-if not PACKED_TEMPLATE.is_file():
+if INCLUDE_TEMPLATE and not PACKED_TEMPLATE.is_file():
     raise SystemExit(
         "Packed template is missing. Run build-installer.ps1 to prepare it."
     )
@@ -16,11 +18,13 @@ datas = [
     (str(ROOT / "Coachen_logo_green_white.png"), "."),
     (str(ROOT / "music.mp3"), "."),
     (str(ROOT / "app_version.txt"), "."),
-    (str(PACKED_TEMPLATE), "."),
     (str(ROOT / "apply_sketch_in_blender.py"), "."),
     (str(ROOT / "THIRD_PARTY_NOTICES.txt"), "."),
     (str(ROOT / "textures"), "textures"),
 ]
+if INCLUDE_TEMPLATE:
+    datas.append((str(PACKED_TEMPLATE), "."))
+
 binaries = []
 hiddenimports = [
     "firebase_client",

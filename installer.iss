@@ -2,6 +2,12 @@
 #ifndef AppVersion
 #define AppVersion "0.0.0"
 #endif
+#ifndef AppDistDirectory
+#define AppDistDirectory "dist"
+#endif
+#ifndef AppBuildVariant
+#define AppBuildVariant ""
+#endif
 #define AppPublisher "Exercise Animator"
 #define AppExeName "ExerciseAnimator.exe"
 
@@ -17,7 +23,7 @@ ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64
 PrivilegesRequired=lowest
 OutputDir=installer_output
-OutputBaseFilename=ExerciseAnimator-Setup-{#AppVersion}
+OutputBaseFilename=ExerciseAnimator-Setup-{#AppVersion}{#AppBuildVariant}
 Compression=lzma2/fast
 SolidCompression=yes
 WizardStyle=modern
@@ -27,7 +33,7 @@ CloseApplications=yes
 Name: "desktopicon"; Description: "Create a desktop shortcut"; GroupDescription: "Additional shortcuts:"; Flags: unchecked
 
 [Files]
-Source: "dist\ExerciseAnimator\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
+Source: "{#AppDistDirectory}\ExerciseAnimator\*"; DestDir: "{app}"; Flags: ignoreversion recursesubdirs createallsubdirs
 
 [Icons]
 Name: "{autoprograms}\{#AppName}"; Filename: "{app}\{#AppExeName}"

@@ -107,6 +107,11 @@ new installer. **Help → Check for updates** starts a check immediately.
 Users of earlier builds without the updater need to install version 1.0.1
 manually once; later versions can be offered from inside the app.
 
+For a smaller alternative installer without `template.blend`, run
+`.\build-installer.ps1 -WithoutTemplate`. It produces
+`ExerciseAnimator-Setup-<version>-NoTemplate.exe`; editing and exercise data
+features work, but Blender rendering is unavailable in this build.
+
 The installer bundles the Python runtime, so users do not need Python
 installed. Blender is used only on the build computer to pack the template; it
 is not included in the installer, so users must install Blender separately to
