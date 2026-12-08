@@ -41,3 +41,4 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\{#AppExeName}"; Tasks: deskto
 
 [Run]
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+Filename: "https://ollama.com/download"; Description: "Open Ollama download page (required for AI features)"; Flags: postinstall shellexec skipifsilent
