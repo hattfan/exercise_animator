@@ -1143,6 +1143,8 @@ class TimelineSchedulingTests(unittest.TestCase):
         sketch._movement_duration_frames = Mock(return_value=20)
         sketch._record_undo = Mock()
         sketch.moves = []
+        sketch.balls = []
+        sketch.move_ball_var = FakeVariable("")
         sketch.selected_timeline_move = None
         sketch.selected_timeline_moves = []
         sketch.timeline_speed_var = FakeVariable(1.0)

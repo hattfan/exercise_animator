@@ -1920,22 +1920,6 @@ class FloorballSketch:
             )
             button.pack(fill="x", pady=3)
             self.action_buttons[action_type] = button
-        ttk.Label(action_panel, text="Ball to move").pack(
-            anchor="w",
-            pady=(5, 0),
-        )
-        self.move_ball_combo = ttk.Combobox(
-            action_panel,
-            textvariable=self.move_ball_var,
-            values=("",),
-            width=14,
-            state="disabled",
-        )
-        self.move_ball_combo.pack(fill="x", pady=(2, 0))
-        self.move_ball_combo.bind(
-            "<<ComboboxSelected>>",
-            lambda _event: self._update_action_guidance(),
-        )
         self._update_ball_to_space_control()
         ttk.Button(
             action_panel,
@@ -9808,13 +9792,13 @@ class FloorballSketch:
                 )
             elif self.move_ball_var.get():
                 self.status_var.set(
-                    f"Move {self.move_ball_var.get()}: click the ball in the "
-                    "sketch or choose it below, then draw its path."
+                    f"Move {self.move_ball_var.get()}: click it in the sketch, "
+                    "then draw its path."
                 )
             else:
                 self.status_var.set(
-                    "Move ball to space: click a ball in the sketch or choose "
-                    "one below, then draw its path to the destination."
+                    "Move ball to space: click a ball in the sketch, then draw "
+                    "its path to the destination."
                 )
         elif not self.players:
             self.status_var.set(f"{action.title()}: add a player first, then select who performs the action.")
@@ -9920,22 +9904,21 @@ class FloorballSketch:
 
     def _update_ball_to_space_control(self):
         combo = getattr(self, "move_ball_combo", None)
-        if combo is None:
-            return
         values = [""] + [
             ball["id"]
             for ball in self.balls
             if isinstance(ball.get("id"), str)
         ]
-        combo.configure(
-            values=tuple(values),
-            state=(
-                "readonly"
-                if self.current_move_type.get() == BALL_TO_SPACE
-                and len(values) > 1
-                else "disabled"
-            ),
-        )
+        if combo is not None:
+            combo.configure(
+                values=tuple(values),
+                state=(
+                    "readonly"
+                    if self.current_move_type.get() == BALL_TO_SPACE
+                    and len(values) > 1
+                    else "disabled"
+                ),
+            )
         if self.move_ball_var.get() not in values:
             self.move_ball_var.set("")
 
@@ -10358,8 +10341,7 @@ class FloorballSketch:
                     )
                 if ball is None:
                     self.status_var.set(
-                        "Click a ball in the sketch, or choose one in the "
-                        "Actions menu before drawing its path."
+                        "Click a ball in the sketch before drawing its path."
                     )
                     return
                 ball_id = ball["id"]

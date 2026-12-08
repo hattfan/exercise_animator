@@ -22,6 +22,7 @@ dist/
 dist-no-template/
 installer_build/
 installer_output/
+coachens_mvp/
 
 .env
 coacharn-5d339-firebase-adminsdk-vlui8-5534a3df2c.json

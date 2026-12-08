@@ -12,6 +12,7 @@ from app_paths import get_application_directory
 API_BASE_URL = "https://api.elevenlabs.io"
 DEFAULT_MODEL_ID = "eleven_v4"
 DEFAULT_VOICE_NAME = "Roger - Laid-Back, Casual, Resonant"
+LANGUAGE_CODES = {"swedish": "sv", "english": "en"}
 API_KEY_ENV_VAR = "ELEVENLABS_API_KEY"
 API_KEY_ENV_VARS = (API_KEY_ENV_VAR, "ELEVEN_LABS_API_KEY")
 
@@ -123,12 +124,17 @@ def list_voices(api_key, timeout=30):
     ]
 
 
-def generate_speech(api_key, voice_id, text, output_path, timeout=120):
+def generate_speech(api_key, voice_id, text, output_path, language, timeout=120):
+    language_code = LANGUAGE_CODES.get(language)
+    if language_code is None:
+        raise ValueError(f"Unsupported speech language: {language}")
+
     request = Request(
         f"{API_BASE_URL}/v1/text-to-speech/{quote(voice_id, safe='')}",
         data=json.dumps({
             "text": text,
             "model_id": DEFAULT_MODEL_ID,
+            "language_code": language_code,
         }).encode("utf-8"),
         headers={
             "Accept": "audio/mpeg",
@@ -190,6 +196,7 @@ def generate_speech_with_pause(
                     voice_id,
                     speech_text,
                     segment_path,
+                    language,
                     timeout=timeout,
                 )
                 character_costs.append(character_cost)

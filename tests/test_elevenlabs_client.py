@@ -122,6 +122,7 @@ class ElevenLabsClientTests(unittest.TestCase):
                     "voice-1",
                     "Spring till mål.",
                     output_path,
+                    "swedish",
                 )
 
             request = urlopen_mock.call_args.args[0]
@@ -130,7 +131,25 @@ class ElevenLabsClientTests(unittest.TestCase):
             self.assertEqual(output_path.read_bytes(), b"mp3 bytes")
             self.assertEqual(body["text"], "Spring till mål.")
             self.assertEqual(body["model_id"], "eleven_v4")
+            self.assertEqual(body["language_code"], "sv")
             self.assertEqual(request.get_header("Xi-api-key"), "test-key")
+
+    def test_generate_speech_sends_english_language_code(self):
+        response = FakeResponse(b"mp3 bytes")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_path = Path(temporary_directory) / "voice.mp3"
+            with patch("elevenlabs_client.urlopen", return_value=response) as urlopen_mock:
+                generate_speech(
+                    "test-key",
+                    "voice-1",
+                    "Flying 2v1.",
+                    output_path,
+                    "english",
+                )
+
+        request = urlopen_mock.call_args.args[0]
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(body["language_code"], "en")
 
     def test_language_speech_adds_one_second_silence_after_title(self):
         generated_texts = []
@@ -165,11 +184,20 @@ class ElevenLabsClientTests(unittest.TestCase):
             def close(self):
                 pass
 
-        def fake_generate_speech(_api_key, _voice_id, text, output_path, timeout):
+        def fake_generate_speech(
+            _api_key,
+            _voice_id,
+            text,
+            output_path,
+            language,
+            timeout,
+        ):
             generated_texts.append(text)
+            generated_languages.append(language)
             Path(output_path).write_bytes(b"segment")
             return Path(output_path), len(text)
 
+        generated_languages = []
         moviepy_module = types.ModuleType("moviepy")
         moviepy_module.AudioFileClip = FakeAudioClip
         moviepy_module.concatenate_audioclips = FakeCombinedClip
@@ -206,6 +234,7 @@ class ElevenLabsClientTests(unittest.TestCase):
                     ):
                         with self.subTest(language=language):
                             generated_texts.clear()
+                            generated_languages.clear()
                             output_path = (
                                 Path(temporary_directory) / f"{language}.mp3"
                             )
@@ -230,6 +259,10 @@ class ElevenLabsClientTests(unittest.TestCase):
                             self.assertEqual(
                                 generated_texts,
                                 [title_text, narration],
+                            )
+                            self.assertEqual(
+                                generated_languages,
+                                [language, language],
                             )
                             self.assertEqual(
                                 captured["clip_durations"],
