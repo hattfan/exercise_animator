@@ -124,18 +124,33 @@ def list_voices(api_key, timeout=30):
     ]
 
 
-def generate_speech(api_key, voice_id, text, output_path, language, timeout=120):
+def generate_speech(
+    api_key,
+    voice_id,
+    text,
+    output_path,
+    language,
+    timeout=120,
+    previous_text=None,
+    next_text=None,
+):
     language_code = LANGUAGE_CODES.get(language)
     if language_code is None:
         raise ValueError(f"Unsupported speech language: {language}")
 
+    request_body = {
+        "text": text,
+        "model_id": DEFAULT_MODEL_ID,
+        "language_code": language_code,
+    }
+    if previous_text:
+        request_body["previous_text"] = previous_text
+    if next_text:
+        request_body["next_text"] = next_text
+
     request = Request(
         f"{API_BASE_URL}/v1/text-to-speech/{quote(voice_id, safe='')}",
-        data=json.dumps({
-            "text": text,
-            "model_id": DEFAULT_MODEL_ID,
-            "language_code": language_code,
-        }).encode("utf-8"),
+        data=json.dumps(request_body).encode("utf-8"),
         headers={
             "Accept": "audio/mpeg",
             "Content-Type": "application/json",
@@ -191,6 +206,11 @@ def generate_speech_with_pause(
         try:
             for index, speech_text in enumerate(speech_parts):
                 segment_path = Path(temporary_directory) / f"segment_{index}.mp3"
+                context = (
+                    {"next_text": text}
+                    if index == 0
+                    else {"previous_text": name}
+                )
                 _, character_cost = generate_speech(
                     api_key,
                     voice_id,
@@ -198,6 +218,7 @@ def generate_speech_with_pause(
                     segment_path,
                     language,
                     timeout=timeout,
+                    **context,
                 )
                 character_costs.append(character_cost)
                 speech_clip = AudioFileClip(str(segment_path))

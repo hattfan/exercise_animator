@@ -151,8 +151,30 @@ class ElevenLabsClientTests(unittest.TestCase):
         body = json.loads(request.data.decode("utf-8"))
         self.assertEqual(body["language_code"], "en")
 
+    def test_generate_speech_includes_neighboring_text_context(self):
+        response = FakeResponse(b"mp3 bytes")
+        with tempfile.TemporaryDirectory() as temporary_directory:
+            output_path = Path(temporary_directory) / "voice.mp3"
+            with patch("elevenlabs_client.urlopen", return_value=response) as urlopen_mock:
+                generate_speech(
+                    "test-key",
+                    "voice-1",
+                    "Flygande 2 mot 1",
+                    output_path,
+                    "swedish",
+                    previous_text="Övningen börjar.",
+                    next_text="Passa bollen.",
+                )
+
+        request = urlopen_mock.call_args.args[0]
+        body = json.loads(request.data.decode("utf-8"))
+        self.assertEqual(body["previous_text"], "Övningen börjar.")
+        self.assertEqual(body["next_text"], "Passa bollen.")
+
     def test_language_speech_adds_one_second_silence_after_title(self):
         generated_texts = []
+        generated_languages = []
+        generated_contexts = []
         segment_durations = {"segment_0.mp3": 2, "segment_1.mp3": 3}
         captured = {}
 
@@ -191,13 +213,15 @@ class ElevenLabsClientTests(unittest.TestCase):
             output_path,
             language,
             timeout,
+            previous_text=None,
+            next_text=None,
         ):
             generated_texts.append(text)
             generated_languages.append(language)
+            generated_contexts.append((previous_text, next_text))
             Path(output_path).write_bytes(b"segment")
             return Path(output_path), len(text)
 
-        generated_languages = []
         moviepy_module = types.ModuleType("moviepy")
         moviepy_module.AudioFileClip = FakeAudioClip
         moviepy_module.concatenate_audioclips = FakeCombinedClip
@@ -235,6 +259,7 @@ class ElevenLabsClientTests(unittest.TestCase):
                         with self.subTest(language=language):
                             generated_texts.clear()
                             generated_languages.clear()
+                            generated_contexts.clear()
                             output_path = (
                                 Path(temporary_directory) / f"{language}.mp3"
                             )
@@ -263,6 +288,10 @@ class ElevenLabsClientTests(unittest.TestCase):
                             self.assertEqual(
                                 generated_languages,
                                 [language, language],
+                            )
+                            self.assertEqual(
+                                generated_contexts,
+                                [(None, narration), (title_text, None)],
                             )
                             self.assertEqual(
                                 captured["clip_durations"],
