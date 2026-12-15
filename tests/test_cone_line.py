@@ -1,6 +1,6 @@
 import unittest
 
-from floorball_sketch import cone_line_positions
+from floorball_sketch import CONE_LINE_PLAYABLE_BOUNDS, cone_line_positions
 
 
 class ConeLinePositionTests(unittest.TestCase):
@@ -24,6 +24,22 @@ class ConeLinePositionTests(unittest.TestCase):
             cone_line_positions((0.5, 0.5), (0.501, 0.501), 1.0, 10),
             [],
         )
+
+    def test_full_line_stays_inside_the_playable_rink_bounds(self):
+        bounds = CONE_LINE_PLAYABLE_BOUNDS
+        positions = cone_line_positions(
+            (0.5, 0.5),
+            (0.5, 1.0),
+            1.0,
+            10,
+            bounds,
+        )
+
+        self.assertEqual(len(positions), 10)
+        self.assertTrue(all(bounds[0] <= x <= bounds[2] for x, _y in positions))
+        self.assertTrue(all(bounds[1] <= y <= bounds[3] for _x, y in positions))
+        self.assertAlmostEqual(positions[0][1], bounds[1])
+        self.assertAlmostEqual(positions[-1][1], bounds[3])
 
 
 if __name__ == "__main__":

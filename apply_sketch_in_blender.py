@@ -22,6 +22,10 @@ MOVE_NLA_TRACKS = {
     "SHOT": (("ShootingStill", None),),
     "STEAL": (("TakeBack", "TakeBallBw"),),
 }
+GOALIE_MOVE_NLA_TRACKS = {
+    "GOALIE_SIDE_STEP": (("Goalie_crouch_sidewalk", None),),
+    "PASS": (("Goalie_throw_crouching", None),),
+}
 TEMPLATE_ACTION_TRACKS = frozenset(
     {
         "IdleWithBall",
@@ -33,11 +37,12 @@ TEMPLATE_ACTION_TRACKS = frozenset(
     }
     | {
         track_name
-        for tracks in MOVE_NLA_TRACKS.values()
+        for tracks in (*MOVE_NLA_TRACKS.values(), *GOALIE_MOVE_NLA_TRACKS.values())
         for track_name, _strip_name in tracks
     }
 )
 BALL_TO_SPACE = "BALL_TO_SPACE"
+LOCOMOTION_MOVE_TYPES = ("RUN", "BACKRUN", "DRIBBLE", "GOALIE_SIDE_STEP")
 BALL_MOVE_TYPES = ("PASS", "DRIBBLE", "SHOT", "STEAL", BALL_TO_SPACE)
 TIMELINE_SCALE_VERSION = 3
 MOVEMENT_TIME_MULTIPLIER = 1.5
@@ -377,14 +382,24 @@ def duplicate_player(template, number=None, player_id=None):
 
 def goalie_object(team):
     team_name = "red" if team == "R" else "blue"
+    preferred_name = f"{team_name}_goalie"
+    armatures = [
+        obj for obj in bpy.context.scene.objects
+        if obj.type == "ARMATURE"
+    ]
     return next(
         (
-            obj for obj in bpy.context.scene.objects
-            if obj.type == "ARMATURE"
-            and "goalie" in obj.name.lower()
-            and team_name in obj.name.lower()
+            obj for obj in armatures
+            if obj.name.lower() == preferred_name
         ),
-        None,
+        next(
+            (
+                obj for obj in armatures
+                if "goalie" in obj.name.lower()
+                and team_name in obj.name.lower()
+            ),
+            None,
+        ),
     )
 
 
@@ -1140,7 +1155,13 @@ def find_nla_strip(obj, track_name, strip_name=None):
     return track, strip
 
 
-def find_move_nla_strip(obj, move_type, running=False):
+def find_move_nla_strip(obj, move_type, running=False, goalkeeper=False):
+    if goalkeeper and move_type in GOALIE_MOVE_NLA_TRACKS:
+        for track_name, strip_name in GOALIE_MOVE_NLA_TRACKS[move_type]:
+            track, strip = find_nla_strip(obj, track_name, strip_name)
+            if strip:
+                return track, strip
+        return None, None
     if move_type == "PASS":
         return find_nla_strip(obj, "PassingRun" if running else "PassingStill")
     if move_type == "SHOT":
@@ -1156,7 +1177,7 @@ def active_locomotion_move(move, player_moves, frame=None, time_scale=1.0):
     frame = int(move["start_frame"]) if frame is None else int(frame)
     locomotion_moves = [
         candidate for candidate in player_moves
-        if candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+        if candidate["type"] in LOCOMOTION_MOVE_TYPES
     ]
     active = max(
         (
@@ -1179,20 +1200,20 @@ def active_locomotion_move(move, player_moves, frame=None, time_scale=1.0):
 
 
 def locomotion_blend_overrides(move, player_moves):
-    if move["type"] not in ("RUN", "BACKRUN", "DRIBBLE"):
+    if move["type"] not in LOCOMOTION_MOVE_TYPES:
         return None, None
 
     move_order = (int(move["start_frame"]), int(move["order"]))
     start = int(move["start_frame"])
     end = int(move["end_frame"])
     previous_move = any(
-        candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+        candidate["type"] in LOCOMOTION_MOVE_TYPES
         and (int(candidate["start_frame"]), int(candidate["order"])) < move_order
         and 0 <= start - int(candidate["end_frame"]) <= 1
         for candidate in player_moves
     )
     next_move = any(
-        candidate["type"] in ("RUN", "BACKRUN", "DRIBBLE")
+        candidate["type"] in LOCOMOTION_MOVE_TYPES
         and (int(candidate["start_frame"]), int(candidate["order"])) > move_order
         and 0 <= int(candidate["start_frame"]) - end <= 1
         for candidate in player_moves
@@ -1399,6 +1420,7 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
     if "facing_degrees" in player:
         heading = math.radians(float(player["facing_degrees"])) + math.pi / 2
         obj.rotation_euler.z = heading
+    initial_heading = heading
     initial = player.get("keyframes", [])
     start_pose = min(initial, key=lambda key: key["frame"]) if initial else player
     obj.location = world_position((start_pose["x"], start_pose["y"]), width, height)
@@ -1445,6 +1467,15 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
         points = [world_position(point, width, height) for point in move["points"]]
         start = int(move["start_frame"])
         end = max(start + 1, int(move["end_frame"]))
+        steps = max(2, len(points))
+        for index in range(steps):
+            fraction = index / (steps - 1)
+            frame = start + fraction * (end - start)
+            obj.location = interpolate_path(points, fraction)
+            obj.keyframe_insert(data_path="location", frame=frame, group="Path")
+        if move["type"] == "GOALIE_SIDE_STEP":
+            continue
+
         heading_window = min(0.25, 4.0 * time_scale / (end - start))
         move_start_heading = heading
         initial_path_heading = path_heading(
@@ -1460,12 +1491,6 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
         while heading_offset < -math.pi:
             heading_offset += math.tau
         heading_transition_frames = min(6.0 * time_scale, float(end - start))
-        steps = max(2, len(points))
-        for index in range(steps):
-            fraction = index / (steps - 1)
-            frame = start + fraction * (end - start)
-            obj.location = interpolate_path(points, fraction)
-            obj.keyframe_insert(data_path="location", frame=frame, group="Path")
         for frame in range(start, end + 1):
             fraction = (frame - start) / max(1, end - start)
             path_heading_at_frame = path_heading(
@@ -1486,16 +1511,28 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
             obj.keyframe_insert(data_path="rotation_euler", index=2, frame=frame, group="Facing")
         final_heading_by_move[id(move)] = heading
 
-    final_events = [
-        (key["frame"], 0, world_position((key["x"], key["y"]), width, height), None)
-        for key in initial
-    ]
+    initial_position = world_position(
+        (start_pose["x"], start_pose["y"]),
+        width,
+        height,
+    )
+    final_positions = [(0, 0, 0, initial_position)]
+    final_headings = [(0, 0, 0, initial_heading)]
+    final_positions.extend(
+        (
+            int(key["frame"]),
+            0,
+            index + 1,
+            world_position((key["x"], key["y"]), width, height),
+        )
+        for index, key in enumerate(initial)
+    )
     for move in moves:
         if move["type"] == "ROTATE":
-            final_events.append((
+            final_headings.append((
                 int(move["end_frame"]),
                 2,
-                world_position(move["points"][0], width, height),
+                int(move["order"]),
                 math.radians(
                     float(move["start_facing_degrees"])
                     + float(move["rotation_delta_degrees"])
@@ -1505,6 +1542,14 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
         if move["type"] in ("PASS", "SHOT"):
             continue
         points = [world_position(point, width, height) for point in move["points"]]
+        final_positions.append((
+            int(move["end_frame"]),
+            1,
+            int(move["order"]),
+            points[-1],
+        ))
+        if move["type"] == "GOALIE_SIDE_STEP":
+            continue
         move_duration = max(1, int(move["end_frame"]) - int(move["start_frame"]))
         heading_window = min(0.25, 4.0 * time_scale / move_duration)
         move_heading = final_heading_by_move.get(id(move))
@@ -1512,23 +1557,26 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
             move_heading = path_heading(
                 points,
                 1.0,
-                heading,
+                initial_heading,
                 heading_window,
                 reverse=move["type"] == "BACKRUN",
             )
-        final_events.append((
+        final_headings.append((
             move["end_frame"],
             1,
-            points[-1],
+            int(move["order"]),
             move_heading,
         ))
-    if final_events:
-        _, _, final_position, final_heading = max(final_events, key=lambda event: (event[0], event[1]))
-        obj.location = final_position
-        if final_heading is not None:
-            obj.rotation_euler.z = final_heading
-        obj.keyframe_insert(data_path="location", frame=frame_end + 1, group="Path")
-        obj.keyframe_insert(data_path="rotation_euler", index=2, frame=frame_end + 1, group="Facing")
+    obj.location = max(
+        final_positions,
+        key=lambda event: (event[0], event[1], event[2]),
+    )[3]
+    obj.rotation_euler.z = max(
+        final_headings,
+        key=lambda event: (event[0], event[1], event[2]),
+    )[3]
+    obj.keyframe_insert(data_path="location", frame=frame_end + 1, group="Path")
+    obj.keyframe_insert(data_path="rotation_euler", index=2, frame=frame_end + 1, group="Facing")
 
     motion_intervals = {
         "location": [
@@ -1539,7 +1587,7 @@ def make_motion_action(obj, player, moves, width, height, frame_end, time_scale=
         "rotation_euler": [
             (int(move["start_frame"]), int(move["end_frame"]))
             for move in moves
-            if move["type"] not in ("PASS", "SHOT")
+            if move["type"] not in ("PASS", "SHOT", "GOALIE_SIDE_STEP")
         ],
     }
     for curve in action_fcurves(action, obj.animation_data):
@@ -2458,7 +2506,11 @@ def create_video_text_overlays(overlays):
             text_data.align_x = align_x
             text_data.align_y = align_y
             text_data.size = (
-                (top - bottom) * 0.045 * VIDEO_TEXT_SIZE_MULTIPLIER
+                (top - bottom)
+                * 0.045
+                * VIDEO_TEXT_SIZE_MULTIPLIER
+                * float(overlay.get("font_size", 100))
+                / 100
             )
             text_obj = bpy.data.objects.new(text_data.name, text_data)
             scene.collection.objects.link(text_obj)
@@ -3124,13 +3176,22 @@ def apply_exercise(
                 obj,
                 move["type"],
                 running=active_run is not None,
+                goalkeeper=player.get("role") == "goalkeeper",
             )
             if source_strip is None:
                 continue
             track_name.mute = True
             if move["type"] in ("PASS", "SHOT"):
-                speed_multiplier = 2.0 if active_run else 1.0
-                if active_run:
+                is_goalkeeper_throw = (
+                    player.get("role") == "goalkeeper"
+                    and move["type"] == "PASS"
+                )
+                speed_multiplier = (
+                    1.0 if is_goalkeeper_throw else 2.0 if active_run else 1.0
+                )
+                if is_goalkeeper_throw:
+                    pose_start = move_start
+                elif active_run:
                     pose_start = max(
                         int(active_run["start_frame"]),
                         min(
@@ -3162,7 +3223,11 @@ def apply_exercise(
                     loop=False,
                 )
                 if is_shot:
-                    _, run_strip = find_move_nla_strip(obj, "RUN")
+                    _, run_strip = find_move_nla_strip(
+                        obj,
+                        "RUN",
+                        goalkeeper=player.get("role") == "goalkeeper",
+                    )
                     next_move_start = min(
                         (
                             int(candidate["start_frame"])
@@ -3208,10 +3273,17 @@ def apply_exercise(
                 animation_start,
                 time_scale,
             )
-            if move["type"] in MOVE_NLA_TRACKS and find_move_nla_strip(
+            if (
+                move["type"] in MOVE_NLA_TRACKS
+                or (
+                    player.get("role") == "goalkeeper"
+                    and move["type"] in GOALIE_MOVE_NLA_TRACKS
+                )
+            ) and find_move_nla_strip(
                 obj,
                 move["type"],
                 running=active_run is not None,
+                goalkeeper=player.get("role") == "goalkeeper",
             )[1] is None:
                 print(
                     f"No matching native NLA strip for {move['type']} on {player_id}; "

@@ -6,7 +6,11 @@ from floorball_sketch import (
     BALL_TO_SPACE,
     FRAME_RATE,
     FloorballSketch,
+    GOALIE_SIDE_STEP,
+    VIDEO_TEXT_SIZE_MULTIPLIER,
+    _is_valid_video_text_overlay,
     _shift_exercise_activity,
+    _timeline_overlap_intervals,
     infer_ball_assignments,
 )
 
@@ -71,7 +75,148 @@ class PlayerPositionTests(unittest.TestCase):
         self.assertEqual(FloorballSketch._position_at(player, 209), (0.2, 0.5))
 
 
+class CanvasPanningTests(unittest.TestCase):
+    @staticmethod
+    def make_sketch():
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.view_pan_x = 0.0
+        sketch.view_pan_y = 0.0
+        sketch._draw = Mock()
+        return sketch
+
+    def test_touchpad_scroll_pans_vertically(self):
+        sketch = self.make_sketch()
+
+        result = sketch._pan_mousewheel(SimpleNamespace(delta=120, state=0))
+
+        self.assertEqual(sketch.view_pan_y, -60.0)
+        self.assertEqual(sketch.view_pan_x, 0.0)
+        self.assertEqual(result, "break")
+        sketch._draw.assert_called_once_with()
+
+    def test_shift_touchpad_scroll_pans_horizontally(self):
+        sketch = self.make_sketch()
+
+        sketch._pan_mousewheel(SimpleNamespace(delta=120, state=0x0001))
+
+        self.assertEqual(sketch.view_pan_x, -60.0)
+        self.assertEqual(sketch.view_pan_y, 0.0)
+
+    def test_native_horizontal_and_vertical_scroll_deltas_pan_both_axes(self):
+        sketch = self.make_sketch()
+
+        sketch._pan_mousewheel(
+            SimpleNamespace(delta=0, deltaX=8, deltaY=-4, state=0)
+        )
+
+        self.assertEqual(sketch.view_pan_x, -4.0)
+        self.assertEqual(sketch.view_pan_y, 2.0)
+
+
+class TimelineOverlapTests(unittest.TestCase):
+    def test_many_overlapping_video_text_events_create_one_overlap_interval(self):
+        events = [
+            {"start": 1, "end": 365 + index}
+            for index in range(7)
+        ]
+
+        self.assertEqual(_timeline_overlap_intervals(events), [(1, 370)])
+
+    def test_adjacent_events_do_not_count_as_overlapping(self):
+        events = [
+            {"start": 1, "end": 5},
+            {"start": 5, "end": 10},
+        ]
+
+        self.assertEqual(_timeline_overlap_intervals(events), [])
+
+
+class VideoTextTimelineDeletionTests(unittest.TestCase):
+    def test_selecting_text_and_pressing_delete_removes_and_redraws_it(self):
+        overlay = {
+            "text": "Practice",
+            "x": 0.5,
+            "y": 0.5,
+            "font_size": 100,
+            "start_frame": 10,
+            "end_frame": 30,
+        }
+        event = {
+            "move": overlay,
+            "track": "video_text",
+            "start": 10,
+            "end": 30,
+            "left": 180,
+            "right": 260,
+            "top": 35,
+            "bottom": 50,
+        }
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.video_text_overlays = [overlay]
+        sketch.label_intervals = []
+        sketch.pause_intervals = []
+        sketch.moves = []
+        sketch.timeline_rows = [{
+            "kind": "video_text",
+            "top": 30,
+            "height": 40,
+            "events": [event],
+        }]
+        sketch.timeline_canvas = FakeTimelineCanvas()
+        sketch.timeline_drag = None
+        sketch.selected_equipment_id = "E1"
+        sketch.selected_timeline_text_overlay = None
+        sketch.selected_timeline_label_interval = None
+        sketch.selected_timeline_pause = None
+        sketch.selected_timeline_move = None
+        sketch.selected_timeline_moves = []
+        sketch.selected_timeline_ball = None
+        sketch._timeline_frame_at = Mock(return_value=10)
+        sketch._seek_timeline_to_x = Mock()
+        sketch._capture_undo_state = Mock(return_value={"moves": []})
+        sketch._record_undo = Mock()
+        sketch._draw = Mock()
+        sketch._draw_timeline = Mock()
+        sketch._text_input_has_focus = Mock(return_value=False)
+        sketch.status_var = Mock()
+
+        sketch._timeline_mouse_down(SimpleNamespace(x=200, y=40, state=0))
+        sketch._delete_shortcut(SimpleNamespace())
+
+        self.assertEqual(sketch.video_text_overlays, [])
+        self.assertIsNone(sketch.selected_timeline_text_overlay)
+        self.assertIsNone(sketch.selected_equipment_id)
+        self.assertEqual(sketch._draw.call_count, 2)
+        self.assertEqual(sketch._draw_timeline.call_count, 2)
+        sketch._record_undo.assert_called_once_with()
+        sketch.status_var.set.assert_called_once_with("Removed video text.")
+
+
 class VideoTextPreviewTests(unittest.TestCase):
+    def test_click_places_pending_video_text_at_the_chosen_canvas_position(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.mode = "place_video_text"
+        sketch._pending_video_text = {
+            "text": "Pass here",
+            "font_size": 150,
+            "start_frame": 10,
+            "end_frame": 100,
+        }
+        sketch._zoomed_canvas_rect = lambda: (20, 30, 220, 130)
+        sketch._to_norm = lambda x, y: ((x - 20) / 200, (130 - y) / 100)
+        sketch._commit_video_text_overlay = Mock()
+
+        sketch._mouse_down(SimpleNamespace(x=75, y=85))
+
+        sketch._commit_video_text_overlay.assert_called_once_with({
+            "text": "Pass here",
+            "font_size": 150,
+            "start_frame": 10,
+            "end_frame": 100,
+            "x": 0.275,
+            "y": 0.45,
+        })
+
     def test_active_video_text_is_drawn_in_its_quadrant(self):
         sketch = FloorballSketch.__new__(FloorballSketch)
         sketch.canvas = Mock()
@@ -116,6 +261,50 @@ class VideoTextPreviewTests(unittest.TestCase):
 
         sketch._draw_video_text_overlays(20, (0, 0, 400, 200), 1.0)
         self.assertEqual(len(sketch.canvas.create_text.call_args_list), 20)
+
+    def test_video_text_can_be_placed_at_any_canvas_coordinate_and_resized(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.canvas = Mock()
+        sketch.video_text_overlays = [{
+            "text": "Anywhere",
+            "x": 0.25,
+            "y": 0.75,
+            "font_size": 200,
+            "start_frame": 1,
+            "end_frame": 10,
+        }]
+
+        sketch._draw_video_text_overlays(1, (10, 20, 410, 220), 1.0)
+
+        text = next(
+            call for call in sketch.canvas.create_text.call_args_list
+            if call.kwargs["fill"] == "white"
+        )
+        self.assertEqual(text.args, (110, 70))
+        self.assertEqual(text.kwargs["anchor"], "center")
+        self.assertEqual(
+            text.kwargs["font"][1],
+            max(10, round(200 * 0.045 * VIDEO_TEXT_SIZE_MULTIPLIER * 2)),
+        )
+
+    def test_video_text_validation_accepts_free_positions_and_sizes(self):
+        overlay = {
+            "text": "Pass here",
+            "x": 0.35,
+            "y": 0.7,
+            "font_size": 150,
+            "start_frame": 1,
+            "end_frame": 20,
+        }
+
+        self.assertTrue(_is_valid_video_text_overlay(overlay))
+
+        overlay["x"] = 1.1
+        self.assertFalse(_is_valid_video_text_overlay(overlay))
+
+        overlay["x"] = 0.35
+        overlay["font_size"] = 301
+        self.assertFalse(_is_valid_video_text_overlay(overlay))
 
 
 class StartMoveAtPlayheadShortcutTests(unittest.TestCase):
@@ -414,6 +603,67 @@ class TimelineSchedulingTests(unittest.TestCase):
             45,
         )
 
+    def test_goalkeeper_slide_and_rotate_start_together_in_either_creation_order(self):
+        slide = {
+            "order": 1,
+            "type": GOALIE_SIDE_STEP,
+            "player": "RGK1",
+            "start_frame": 145,
+            "end_frame": 169,
+            "points": [(0.2, 0.3), (0.5, 0.3)],
+        }
+        rotation = {
+            "order": 1,
+            "type": "ROTATE",
+            "player": "RGK1",
+            "start_frame": 151,
+            "end_frame": 168,
+            "points": [(0.2, 0.3), (0.2, 0.3)],
+        }
+        self.sketch.moves = [slide]
+
+        self.assertEqual(
+            self.sketch._new_move_start_frame(2, "RGK1", "ROTATE"),
+            145,
+        )
+
+        self.sketch.moves = [rotation]
+        self.assertEqual(
+            self.sketch._new_move_start_frame(2, "RGK1", GOALIE_SIDE_STEP),
+            151,
+        )
+
+    def test_goalkeeper_slide_keeps_rotate_overlap_after_older_locomotion(self):
+        self.sketch.moves = [
+            {
+                "order": 1,
+                "type": "RUN",
+                "player": "RGK1",
+                "start_frame": 1,
+                "end_frame": 120,
+                "points": [(0.1, 0.2), (0.3, 0.2)],
+            },
+            {
+                "order": 2,
+                "type": "ROTATE",
+                "player": "RGK1",
+                "start_frame": 121,
+                "end_frame": 140,
+                "points": [(0.3, 0.2), (0.3, 0.2)],
+            },
+        ]
+
+        self.assertEqual(
+            self.sketch._overlapped_action_start_frame(
+                "RGK1",
+                GOALIE_SIDE_STEP,
+                3,
+                141,
+                30,
+            ),
+            121,
+        )
+
     def test_shot_after_incoming_pass_uses_overlapping_run_variant(self):
         self.sketch.moves = [
             {
@@ -564,6 +814,93 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertEqual(
             self.sketch._preview_facing_degrees(self.sketch.players[1], 10),
             0.0,
+        )
+
+    def test_goalkeeper_side_step_keeps_facing_while_moving(self):
+        goalie = {
+            "id": "RGK1",
+            "role": "goalkeeper",
+            "facing_degrees": 25.0,
+        }
+        self.sketch.moves = [{
+            "order": 1,
+            "type": GOALIE_SIDE_STEP,
+            "player": "RGK1",
+            "start_frame": 1,
+            "end_frame": 11,
+            "points": [(0.5, 0.2), (0.5, 0.8)],
+        }]
+
+        self.assertEqual(self.sketch._preview_facing_degrees(goalie, 5), 25.0)
+        self.assertEqual(self.sketch._preview_facing_degrees(goalie, 11), 25.0)
+
+    def test_goalkeeper_run_follows_the_direction_of_its_path(self):
+        goalie = {
+            "id": "RGK1",
+            "role": "goalkeeper",
+            "facing_degrees": 25.0,
+        }
+        self.sketch.moves = [{
+            "order": 1,
+            "type": "RUN",
+            "player": "RGK1",
+            "start_frame": 1,
+            "end_frame": 11,
+            "points": [(0.5, 0.2), (0.5, 0.8)],
+        }]
+
+        self.assertEqual(self.sketch._preview_facing_degrees(goalie, 5), 90.0)
+
+    def test_rotate_does_not_override_a_simultaneous_goalkeeper_slide_position(self):
+        goalie = {
+            "id": "RGK1",
+            "role": "goalkeeper",
+            "x": 0.2,
+            "y": 0.3,
+        }
+        self.sketch.moves = [
+            {
+                "order": 1,
+                "type": GOALIE_SIDE_STEP,
+                "player": "RGK1",
+                "start_frame": 1,
+                "end_frame": 11,
+                "points": [(0.2, 0.3), (0.8, 0.3)],
+            },
+            {
+                "order": 2,
+                "type": "ROTATE",
+                "player": "RGK1",
+                "start_frame": 1,
+                "end_frame": 10,
+                "points": [(0.2, 0.3), (0.2, 0.3)],
+            },
+        ]
+
+        self.assertEqual(self.sketch._preview_position(goalie, 6), (0.5, 0.3))
+
+    def test_goalkeeper_side_step_button_is_only_enabled_for_a_goalkeeper(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.players = [
+            {"id": "R1"},
+            {"id": "RGK1", "role": "goalkeeper"},
+        ]
+        sketch.selected_player = "R1"
+        sketch.current_move_type = FakeVariable("RUN")
+        side_step_button = Mock()
+        sketch.action_buttons = {GOALIE_SIDE_STEP: side_step_button}
+
+        sketch._update_action_buttons()
+        side_step_button.configure.assert_called_with(
+            style="Tool.TButton",
+            state="disabled",
+        )
+
+        sketch.selected_player = "RGK1"
+        sketch._update_action_buttons()
+        side_step_button.configure.assert_called_with(
+            style="Tool.TButton",
+            state="normal",
         )
 
     def test_preview_facing_points_backwards_during_backrun(self):
@@ -1018,6 +1355,26 @@ class TimelineSchedulingTests(unittest.TestCase):
         )
         self.assertFalse(any(row["kind"] == "player" for row in rows))
 
+    def test_move_ball_to_space_does_not_move_the_player_in_preview(self):
+        player = {
+            "id": "R1",
+            "x": 0.2,
+            "y": 0.3,
+            "keyframes": [{"frame": 1, "x": 0.2, "y": 0.3}],
+        }
+        move_ball = {
+            "order": 1,
+            "type": BALL_TO_SPACE,
+            "player": "R1",
+            "ball_id": "Ball1",
+            "start_frame": 1,
+            "end_frame": 11,
+            "points": [(0.2, 0.3), (0.8, 0.7)],
+        }
+        self.sketch._timed_moves = lambda: [move_ball]
+
+        self.assertEqual(self.sketch._preview_position(player, 11), (0.2, 0.3))
+
     def test_unowned_ball_uses_its_sketch_position_before_moving(self):
         self.sketch.players = []
         self.sketch.balls = [{
@@ -1127,7 +1484,7 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertEqual(sketch.moves[0]["ball_id"], "Ball1")
         self.assertEqual(sketch.moves[0]["points"], [(0.35, 0.45), (0.7, 0.7)])
 
-    def test_move_ball_to_space_records_the_selected_ball_and_route(self):
+    def test_move_ball_to_space_records_a_straight_arrow_to_destination(self):
         sketch = FloorballSketch.__new__(FloorballSketch)
         sketch._ball_to_space_pending = {
             "order": 1,
@@ -1137,9 +1494,13 @@ class TimelineSchedulingTests(unittest.TestCase):
             "start_position": (0.2, 0.3),
             "start_at_playhead": True,
         }
-        sketch.current_stroke = [(0.2, 0.3), (0.7, 0.8)]
+        sketch.current_stroke = [
+            (0.2, 0.3),
+            (0.35, 0.4),
+            (0.5, 0.6),
+            (0.7, 0.8),
+        ]
         sketch.path_style = FakeVariable("Smooth")
-        sketch._format_path = lambda points, straight=False: list(points)
         sketch._movement_duration_frames = Mock(return_value=20)
         sketch._record_undo = Mock()
         sketch.moves = []
@@ -1229,13 +1590,18 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertIn("Choose a receiver or select Pass to area", self.sketch.status_var.get())
 
     def test_area_pass_can_start_a_route_without_a_receiver(self):
-        player = {"id": "R1", "x": 0.2, "y": 0.3}
+        player = {
+            "id": "RGK1",
+            "role": "goalkeeper",
+            "x": 0.2,
+            "y": 0.3,
+        }
         self.sketch.mode = "draw"
         self.sketch.current_move_type = FakeVariable("PASS")
         self.sketch.receiver_var = FakeVariable("—")
         self.sketch.pass_to_area_selected = True
         self.sketch.current_stroke = []
-        self.sketch.selected_player = "R1"
+        self.sketch.selected_player = "RGK1"
         self.sketch.players = [player]
         self.sketch._zoomed_canvas_rect = Mock(return_value=(0, 0, 100, 100))
         self.sketch._prepare_new_move_order = Mock()
@@ -1393,9 +1759,9 @@ class TimelineSchedulingTests(unittest.TestCase):
         )
 
     def test_assign_ball_now_uses_the_current_frame(self):
-        self.sketch.players = [{"id": "R1"}]
+        self.sketch.players = [{"id": "RGK1", "role": "goalkeeper"}]
         self.sketch.balls = []
-        self.sketch.selected_player = "R1"
+        self.sketch.selected_player = "RGK1"
         self.sketch.next_ball = 1
         self.sketch.frame_var = FakeVariable(42)
         self.sketch.status_var = Mock()
@@ -1407,11 +1773,11 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         self.assertEqual(
             self.sketch.balls,
-            [{"id": "Ball1", "player": "R1", "start_frame": 42}],
+            [{"id": "Ball1", "player": "RGK1", "start_frame": 42}],
         )
         self.sketch._draw_timeline.assert_called_once_with()
         self.sketch.status_var.set.assert_called_once_with(
-            "Assigned a ball to R1 from frame 42."
+            "Assigned a ball to RGK1 from frame 42."
         )
 
     def test_assigned_ball_appears_in_timeline_and_can_be_deleted(self):
@@ -1939,9 +2305,13 @@ class TimelineSchedulingTests(unittest.TestCase):
         )
         self.assertEqual((later["start_frame"], later["end_frame"]), (41, 46))
 
-    def test_new_passes_do_not_enable_removed_direct_or_flip_options(self):
-        self.sketch.players = [{"id": "R1"}, {"id": "Coach"}]
-        self.sketch.selected_player = "R1"
+    def test_goalkeeper_can_create_a_pass(self):
+        self.sketch.players = [
+            {"id": "RGK1", "role": "goalkeeper"},
+            {"id": "Coach"},
+        ]
+        self.sketch.balls = [{"id": "Ball1", "player": "RGK1", "start_frame": 1}]
+        self.sketch.selected_player = "RGK1"
         self.sketch.moves = []
         self.sketch.order_var = FakeVariable(1)
         self.sketch.timeline_speed_var = FakeVariable(1.0)
@@ -1963,6 +2333,7 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.sketch._create_pass_to_receiver("Coach")
 
         self.assertEqual(self.sketch.moves[0]["type"], "PASS")
+        self.assertEqual(self.sketch.moves[0]["player"], "RGK1")
         self.assertNotIn("direct_pass", self.sketch.moves[0])
         self.assertNotIn("flip_pass", self.sketch.moves[0])
 

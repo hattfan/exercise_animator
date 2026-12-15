@@ -129,6 +129,28 @@ class GoalSketchPreviewTests(unittest.TestCase):
                 ]
                 self.assertEqual(centers, expected_centers)
 
+    def test_goal_markers_draw_from_the_currently_moved_positions(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.goal_placement_var = FakeVariable("2 goals (standard)")
+        sketch.goal_positions = {"left": (0.25, 0.3), "right": (0.75, 0.7)}
+        sketch.canvas = FakeCanvas()
+        sketch._to_canvas = lambda point: (
+            point[0] * 1000,
+            500 - point[1] * 500,
+        )
+        sketch._canvas_scale_factor = lambda _rink_rect=None: 1.0
+
+        sketch._draw_goal_markers((0, 0, 1000, 500))
+
+        centers = [
+            (
+                (rectangle[0] + rectangle[2]) / 2,
+                (rectangle[1] + rectangle[3]) / 2,
+            )
+            for rectangle in sketch.canvas.rectangles
+        ]
+        self.assertEqual(centers, [(250, 350), (750, 150)])
+
     def test_goal_marker_dimensions_scale_with_the_rink(self):
         sketch = FloorballSketch.__new__(FloorballSketch)
         sketch.goal_placement_var = FakeVariable("2 goals (standard)")

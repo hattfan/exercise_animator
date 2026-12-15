@@ -135,6 +135,13 @@ function updateHistoryButtons() {
   if (redoButton) redoButton.disabled = redoHistory.length === 0;
 }
 
+function updateDeleteButton() {
+  const deleteButton = document.querySelector("#deleteSelected");
+  if (deleteButton) {
+    deleteButton.hidden = !selectedCanvasObject && !selectedBlock;
+  }
+}
+
 function createEmptyExercise() {
   return {
     format: "floorball-exercise",
@@ -874,7 +881,7 @@ function coneLinePositions(start, pointer, spanFraction, count) {
   const direction = axisDelta > 0 ? 1 : -1;
   const axisSize = horizontal ? RINK_W : RINK_H;
   const perpendicularSize = horizontal ? RINK_H : RINK_W;
-  const coneInset = 11;
+  const coneInset = 24;
   const axisInset = coneInset / axisSize;
   const axisMin = axisInset;
   const axisMax = 1 - axisInset;
@@ -1464,7 +1471,7 @@ function drawRink() {
       context.fillText(line, x, lineY);
     });
   }
-
+  updateDeleteButton();
 }
 
 function updateReceiverOptions() {
@@ -1692,7 +1699,7 @@ function updateToolButtons() {
     button.classList.toggle("active", button.dataset.tool === activeTool);
   });
   const names = {
-    select: "Dra i mål eller annat objekt för att flytta det.",
+    select: "Markera ett mål eller annat objekt och dra det för att flytta.",
     draw: "Dra direkt från spelaren som ska röra sig. Du kan också markera spelaren först.",
     add_R: "Klicka på planen för att placera nästa röda spelare. Dra vidare för att ange riktning.",
     add_B: "Klicka på planen för att placera nästa blå spelare. Dra vidare för att ange riktning.",
@@ -2419,6 +2426,7 @@ function renderTimeline() {
     setFrame(currentFrame() + (event.key === "ArrowRight" ? 1 : -1));
   });
   timeline.append(playhead);
+  updateDeleteButton();
 }
 
 function timelineFrameAt(clientX) {
