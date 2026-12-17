@@ -384,6 +384,31 @@ class ExerciseVideoTests(unittest.TestCase):
             [{"frame": 30, "duration_seconds": 2.0}],
         )
 
+    def test_video_render_queue_skips_invalid_exercises_and_keeps_valid_ones(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._prepare_video_queue_item = Mock(
+            side_effect=[
+                FileNotFoundError("missing music file"),
+                {"name": "Good exercise"},
+            ]
+        )
+
+        queue, skipped = sketch._prepare_video_render_queue(
+            [
+                (Path("broken.json"), "Broken exercise", None),
+                (Path("good.json"), "Good exercise", ["top_left"]),
+            ]
+        )
+
+        self.assertEqual(
+            queue,
+            [{"name": "Good exercise", "gif_selected_quadrants": ["top_left"]}],
+        )
+        self.assertEqual(
+            skipped,
+            [("Broken exercise", "missing music file")],
+        )
+
     def test_saved_video_voice_status_reports_each_required_language(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
             root = Path(temporary_directory)
@@ -867,7 +892,9 @@ class ExerciseVideoTests(unittest.TestCase):
         sketch = FloorballSketch.__new__(FloorballSketch)
         sketch._video_render_queue = [queue_item]
         sketch._video_render_queue_index = 0
-        sketch._clear_video_render_queue = Mock()
+        sketch._video_queue_rendered = []
+        sketch._video_queue_failures = []
+        sketch._finish_video_render_queue = Mock()
         sketch.status_var = Mock()
 
         sketch._video_queue_gif_succeeded(
@@ -877,8 +904,106 @@ class ExerciseVideoTests(unittest.TestCase):
 
         self.assertEqual(sketch._video_render_queue_index, 1)
         self.assertEqual(queue_item["gif_path"], "Practice_overview.gif")
-        sketch._clear_video_render_queue.assert_called_once()
-        self.assertIn("GIF", sketch.status_var.set.call_args.args[0])
+        self.assertEqual(
+            sketch._video_queue_rendered,
+            [{
+                "name": "Saved practice",
+                "outputs": ("Practice_overview.gif",),
+            }],
+        )
+        sketch._finish_video_render_queue.assert_called_once()
+
+    def test_video_render_failure_is_recorded_and_queue_continues(self):
+        failed_item = {"name": "Broken exercise"}
+        next_item = {"name": "Next exercise"}
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._video_render_queue = [failed_item, next_item]
+        sketch._video_render_queue_index = 0
+        sketch._video_queue_failures = []
+        sketch.status_var = Mock()
+        sketch.root = Mock()
+        sketch._stop_render_log = Mock()
+
+        sketch._video_render_failed("Blender exited with code 1.", failed_item)
+
+        self.assertEqual(sketch._video_render_queue_index, 1)
+        self.assertEqual(
+            sketch._video_queue_failures,
+            [{
+                "name": "Broken exercise",
+                "stage": "Video render",
+                "error": "Blender exited with code 1.",
+                "partial_outputs": (),
+            }],
+        )
+        sketch.root.after.assert_called_once_with(
+            100,
+            sketch._render_next_video_queue_item,
+        )
+
+    def test_gif_failure_reports_videos_already_rendered_and_continues(self):
+        failed_item = {
+            "name": "Partial exercise",
+            "video_output_paths": (
+                "Partial_swedish.mp4",
+                "Partial_english.mp4",
+            ),
+        }
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._video_render_queue = [failed_item, {"name": "Next exercise"}]
+        sketch._video_render_queue_index = 0
+        sketch._video_queue_failures = []
+        sketch.status_var = Mock()
+        sketch.root = Mock()
+        sketch._stop_render_log = Mock()
+
+        sketch._gif_render_failed("GIF generation failed.", failed_item)
+
+        self.assertEqual(sketch._video_render_queue_index, 1)
+        self.assertEqual(
+            sketch._video_queue_failures,
+            [{
+                "name": "Partial exercise",
+                "stage": "Overview GIF",
+                "error": "GIF generation failed.",
+                "partial_outputs": (
+                    "Partial_swedish.mp4",
+                    "Partial_english.mp4",
+                ),
+            }],
+        )
+        sketch.root.after.assert_called_once_with(
+            100,
+            sketch._render_next_video_queue_item,
+        )
+
+    def test_video_queue_summary_lists_rendered_outputs_and_failures(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch._video_render_queue = []
+        sketch._video_queue_rendered = [{
+            "name": "Completed exercise",
+            "outputs": ("Completed_swedish.mp4", "Completed_overview.gif"),
+        }]
+        sketch._video_queue_failures = [{
+            "name": "Broken exercise",
+            "stage": "Preparation",
+            "error": "Missing music.mp3",
+            "partial_outputs": (),
+        }]
+        sketch.render_menu = Mock()
+        sketch.custom_menu = Mock()
+        sketch.root = Mock()
+        sketch.status_var = Mock()
+        sketch._update_firebase_upload_menu_state = Mock()
+
+        with patch("floorball_sketch.messagebox.showinfo") as showinfo:
+            sketch._finish_video_render_queue()
+
+        summary = showinfo.call_args.args[1]
+        self.assertIn("Completed exercise: Completed_swedish.mp4, Completed_overview.gif", summary)
+        self.assertIn("Broken exercise (Preparation): Missing music.mp3", summary)
+        self.assertIn("Rendered successfully (1)", summary)
+        self.assertIn("Failed or skipped (1)", summary)
 
     def test_video_render_removes_only_the_working_blend_copy(self):
         with tempfile.TemporaryDirectory() as temporary_directory:
