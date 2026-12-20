@@ -42,6 +42,7 @@ TEMPLATE_ACTION_TRACKS = frozenset(
     }
 )
 BALL_TO_SPACE = "BALL_TO_SPACE"
+BALL_PICKUP = "BALL_PICKUP"
 LOCOMOTION_MOVE_TYPES = ("RUN", "BACKRUN", "DRIBBLE", "GOALIE_SIDE_STEP")
 BALL_MOVE_TYPES = ("PASS", "DRIBBLE", "SHOT", "STEAL", BALL_TO_SPACE)
 TIMELINE_SCALE_VERSION = 3
@@ -629,6 +630,12 @@ def path_fractions(points):
 
 def ball_travel_end(start, end):
     return start + max(1, round((end - start) / 2))
+
+
+def steal_transfer_frame(move):
+    start = int(move["start_frame"])
+    end = max(start + 1, int(move["end_frame"]))
+    return ball_travel_end(start, end)
 
 
 def ball_move_frames(move):
@@ -1315,7 +1322,7 @@ def ball_possession_intervals(ball_record, ball_moves, frame_end):
         if move["type"] == "PASS":
             start, travel_end = ball_move_frames(move)
         elif move["type"] == "STEAL":
-            travel_end = int(move["end_frame"])
+            travel_end = steal_transfer_frame(move)
         if owner:
             intervals.append((owner, possession_start, start))
         if move["type"] == "PASS":
@@ -1324,6 +1331,9 @@ def ball_possession_intervals(ball_record, ball_moves, frame_end):
         elif move["type"] == "STEAL":
             owner = move["player"]
             possession_start = travel_end
+        elif move["type"] == BALL_PICKUP:
+            owner = move["player"]
+            possession_start = start
         else:
             owner = None
     if owner:
@@ -1338,7 +1348,8 @@ def idle_with_ball_intervals(ball_records, movements, frame_end, time_scale=1.0)
         ball_id = ball_record["id"]
         ball_moves = [
             move for move in movements
-            if move.get("ball_id") == ball_id and move["type"] in BALL_MOVE_TYPES
+            if move.get("ball_id") == ball_id
+            and move["type"] in (*BALL_MOVE_TYPES, BALL_PICKUP)
         ]
         incoming_starts = {}
         for move in ball_moves:
@@ -1662,8 +1673,23 @@ def infer_ball_assignments(moves):
         start = int(move["start_frame"])
         pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
         while pending_transfers and pending_transfers[0][0] <= start:
-            frame, order, ball_id, receiver = pending_transfers.pop(0)
+            frame, order, ball_id, receiver, _ = pending_transfers.pop(0)
             owners[ball_id] = (receiver, frame, order)
+        if move["type"] == BALL_PICKUP:
+            ball_id = move.get("ball_id")
+            state = owners.get(ball_id)
+            if (
+                not isinstance(ball_id, str)
+                or not ball_id
+                or state is None
+                or state[0] is not None
+                or state[1] > start
+            ):
+                raise ValueError(
+                    f"Loose ball {ball_id or '?'} is not available at frame {start}."
+                )
+            owners[ball_id] = (move["player"], start, int(move["order"]))
+            continue
         if move["type"] not in BALL_MOVE_TYPES:
             continue
         if move["type"] == BALL_TO_SPACE and (
@@ -1708,6 +1734,10 @@ def infer_ball_assignments(moves):
                     index for index, transfer in enumerate(pending_transfers)
                     if transfer[3] == owner_player
                     and (
+                        transfer[4] != "STEAL"
+                        or transfer[0] <= start
+                    )
+                    and (
                         requested_ball_id is None
                         or transfer[2] == requested_ball_id
                     )
@@ -1715,7 +1745,9 @@ def infer_ball_assignments(moves):
                 None,
             )
             if incoming_index is not None:
-                frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                frame, order, ball_id, receiver, _ = pending_transfers.pop(
+                    incoming_index
+                )
                 owners[ball_id] = (receiver, start, order)
                 candidates = [(start, order, ball_id)]
         if candidates:
@@ -1744,15 +1776,18 @@ def infer_ball_assignments(moves):
                 int(move["order"]) * 10000 + transfer_index,
                 ball_id,
                 move.get("receiver"),
+                "PASS",
             ))
         elif move["type"] == "STEAL":
             transfer_index += 1
             pending_transfers.append((
-                int(move["end_frame"]),
+                steal_transfer_frame(move),
                 int(move["order"]) * 10000 + transfer_index,
                 ball_id,
                 move["player"],
+                "STEAL",
             ))
+            owners[ball_id] = (None, start, int(move["order"]))
         elif move["type"] == BALL_TO_SPACE:
             owners[ball_id] = (None, start, len(owners))
         elif move["type"] == "SHOT":
@@ -1776,12 +1811,33 @@ def assign_ball_ids(balls, moves):
         start = int(move["start_frame"])
         pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
         while pending_transfers and pending_transfers[0][0] <= start:
-            frame, order, ball_id, receiver = pending_transfers.pop(0)
+            frame, order, ball_id, receiver, _ = pending_transfers.pop(0)
             state = owners[ball_id]
             state["player"] = receiver
             state["acquired"] = frame
             state["index"] = order
         assigned_move = dict(move)
+        if move["type"] == BALL_PICKUP:
+            ball_id = move.get("ball_id")
+            state = owners.get(ball_id)
+            if (
+                not isinstance(ball_id, str)
+                or not ball_id
+                or state is None
+                or state["player"] is not None
+                or state["acquired"] > start
+            ):
+                raise ValueError(
+                    f"Loose ball {ball_id or '?'} is not available at frame {start}."
+                )
+            assigned_move["ball_id"] = ball_id
+            owners[ball_id] = {
+                "player": move["player"],
+                "acquired": start,
+                "index": int(move["order"]),
+            }
+            assigned_moves.append(assigned_move)
+            continue
         if move["type"] not in BALL_MOVE_TYPES:
             assigned_moves.append(assigned_move)
             continue
@@ -1830,6 +1886,10 @@ def assign_ball_ids(balls, moves):
                     index for index, transfer in enumerate(pending_transfers)
                     if transfer[3] == owner_player
                     and (
+                        transfer[4] != "STEAL"
+                        or transfer[0] <= start
+                    )
+                    and (
                         requested_ball_id is None
                         or transfer[2] == requested_ball_id
                     )
@@ -1837,7 +1897,9 @@ def assign_ball_ids(balls, moves):
                 None,
             )
             if incoming_index is not None:
-                frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                frame, order, ball_id, receiver, _ = pending_transfers.pop(
+                    incoming_index
+                )
                 owners[ball_id] = {
                     "player": receiver,
                     "acquired": start,
@@ -1862,15 +1924,22 @@ def assign_ball_ids(balls, moves):
                     int(move["order"]) * 10000 + transfer_index,
                     ball_id,
                     move.get("receiver"),
+                    "PASS",
                 ))
             elif move["type"] == "STEAL":
                 transfer_index += 1
                 pending_transfers.append((
-                    int(move["end_frame"]),
+                    steal_transfer_frame(move),
                     int(move["order"]) * 10000 + transfer_index,
                     ball_id,
                     move["player"],
+                    "STEAL",
                 ))
+                owners[ball_id] = {
+                    "player": None,
+                    "acquired": start,
+                    "index": int(move["order"]),
+                }
             elif move["type"] == BALL_TO_SPACE:
                 owners[ball_id]["player"] = None
             elif move["type"] == "SHOT":
@@ -1891,7 +1960,8 @@ def make_ball_action(
     ball_id = ball_record["id"]
     ball_moves = [
         move for move in moves
-        if move.get("ball_id") == ball_id and move["type"] in BALL_MOVE_TYPES
+        if move.get("ball_id") == ball_id
+        and move["type"] in (*BALL_MOVE_TYPES, BALL_PICKUP)
     ]
     for constraint in list(ball.constraints):
         if constraint.name.startswith((
@@ -1940,9 +2010,14 @@ def make_ball_action(
         and not obj.hide_render
     ]
     for move in sorted(ball_moves, key=lambda item: (item["start_frame"], item["order"])):
+        if move["type"] == BALL_PICKUP:
+            continue
         if move["type"] == "PASS":
             start, travel_end = ball_move_frames(move)
-        elif move["type"] in ("STEAL", BALL_TO_SPACE):
+        elif move["type"] == "STEAL":
+            start = int(move["start_frame"])
+            travel_end = steal_transfer_frame(move)
+        elif move["type"] == BALL_TO_SPACE:
             start = int(move["start_frame"])
             travel_end = int(move["end_frame"])
         else:
@@ -2758,6 +2833,18 @@ def create_equipment(items, width, height):
         return
     cone_material = equipment_material("Sketch Cone Orange", (1.0, 0.22, 0.025, 1.0))
     ball_material = equipment_material("Sketch Ball White", (0.92, 0.94, 1.0, 1.0))
+    small_goal_frame_material = equipment_material(
+        "Sketch Small Goal Frame",
+        (0.88, 0.9, 0.93, 1.0),
+    )
+    small_goal_opening_material = equipment_material(
+        "Sketch Small Goal Opening",
+        (0.78, 0.08, 0.06, 1.0),
+    )
+    small_goal_net_material = equipment_material(
+        "Sketch Small Goal Net",
+        (0.6, 0.68, 0.76, 1.0),
+    )
     for index, item in enumerate(items, start=1):
         x, y, _ = world_position((float(item["x"]), float(item["y"])), width, height)
         if item["type"] == "CONE":
@@ -2796,6 +2883,93 @@ def create_equipment(items, width, height):
             instance.location = (x - source_center_x, y - source_center_y, 0.0)
             bpy.context.scene.collection.objects.link(instance)
             objects = [instance]
+        elif item["type"] == "SMALL_GOAL":
+            objects = []
+            angle = math.radians(float(item.get("facing_degrees", 0.0)))
+            cosine = math.cos(angle)
+            sine = math.sin(angle)
+            depth = 0.2875
+            goal_width = 0.8
+            goal_height = 0.48
+            front_x = depth / 2
+            back_x = -depth / 2
+            side_y = goal_width / 2
+
+            def goal_point(local_x, local_y, z):
+                return (
+                    x + local_x * cosine - local_y * sine,
+                    y + local_x * sine + local_y * cosine,
+                    z,
+                )
+
+            def add_goal_beam(start, end, radius, material):
+                direction = Vector(end) - Vector(start)
+                bpy.ops.mesh.primitive_cylinder_add(
+                    vertices=10,
+                    radius=radius,
+                    depth=direction.length,
+                    location=(Vector(start) + Vector(end)) / 2,
+                )
+                beam = bpy.context.object
+                beam.rotation_mode = "QUATERNION"
+                beam.rotation_quaternion = direction.to_track_quat("Z", "Y")
+                beam.data.materials.append(material)
+                objects.append(beam)
+
+            floor_z = 0.025
+            top_z = goal_height
+            for side in (-side_y, side_y):
+                add_goal_beam(
+                    goal_point(front_x, side, floor_z),
+                    goal_point(front_x, side, top_z),
+                    0.02,
+                    small_goal_opening_material,
+                )
+                add_goal_beam(
+                    goal_point(back_x, side, floor_z),
+                    goal_point(back_x, side, top_z),
+                    0.014,
+                    small_goal_frame_material,
+                )
+                add_goal_beam(
+                    goal_point(back_x, side, floor_z),
+                    goal_point(front_x, side, floor_z),
+                    0.012,
+                    small_goal_frame_material,
+                )
+                add_goal_beam(
+                    goal_point(back_x, side, top_z),
+                    goal_point(front_x, side, top_z),
+                    0.012,
+                    small_goal_frame_material,
+                )
+            add_goal_beam(
+                goal_point(front_x, -side_y, top_z),
+                goal_point(front_x, side_y, top_z),
+                0.02,
+                small_goal_opening_material,
+            )
+            add_goal_beam(
+                goal_point(back_x, -side_y, top_z),
+                goal_point(back_x, side_y, top_z),
+                0.014,
+                small_goal_frame_material,
+            )
+            for fraction in (1 / 3, 2 / 3):
+                net_y = -side_y + goal_width * fraction
+                add_goal_beam(
+                    goal_point(back_x, net_y, floor_z),
+                    goal_point(back_x, net_y, top_z),
+                    0.003,
+                    small_goal_net_material,
+                )
+                net_z = floor_z + (top_z - floor_z) * fraction
+                add_goal_beam(
+                    goal_point(back_x, -side_y, net_z),
+                    goal_point(back_x, side_y, net_z),
+                    0.003,
+                    small_goal_net_material,
+                )
         else:
             bpy.ops.mesh.primitive_uv_sphere_add(
                 segments=16,
@@ -3123,7 +3297,8 @@ def apply_exercise(
         player = by_id[player_id]
         player_moves = [
             move for move in movements
-            if move["player"] == player_id and move["type"] != BALL_TO_SPACE
+            if move["player"] == player_id
+            and move["type"] not in (BALL_TO_SPACE, BALL_PICKUP)
         ]
         remove_generated_tracks(obj)
         mute_template_action_tracks(obj)

@@ -3,6 +3,7 @@ from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
 from floorball_sketch import (
+    BALL_PICKUP,
     BALL_TO_SPACE,
     FRAME_RATE,
     FloorballSketch,
@@ -20,13 +21,14 @@ class FakeTimelineCanvas:
         self.scroll = None
         self.configuration = {}
         self.offset = 0.0
+        self.y_offset = 0.0
         self.moves = []
 
     def canvasx(self, value):
         return value + self.offset
 
     def canvasy(self, value):
-        return value
+        return value + self.y_offset
 
     def winfo_exists(self):
         return True
@@ -127,12 +129,12 @@ class CanvasPanningTests(unittest.TestCase):
         self.assertEqual(result, "break")
         sketch._draw.assert_called_once_with()
 
-    def test_shift_touchpad_scroll_pans_horizontally(self):
+    def test_shift_mousewheel_pans_horizontally_at_reduced_speed(self):
         sketch = self.make_sketch()
 
         sketch._pan_mousewheel(SimpleNamespace(delta=120, state=0x0001))
 
-        self.assertEqual(sketch.view_pan_x, -60.0)
+        self.assertEqual(sketch.view_pan_x, -18.0)
         self.assertEqual(sketch.view_pan_y, 0.0)
 
     def test_native_horizontal_and_vertical_scroll_deltas_pan_both_axes(self):
@@ -483,10 +485,12 @@ class BallStealTimelineTests(unittest.TestCase):
             self.sketch._ball_move_assignments(),
             {1: "Ball1", 2: "Ball1"},
         )
-        self.assertTrue(self.sketch._player_has_ball_at_frame("B1", 15))
-        self.assertFalse(self.sketch._player_has_ball_at_frame("R1", 15))
+        self.assertTrue(self.sketch._player_has_ball_at_frame("B1", 9))
+        self.assertFalse(self.sketch._player_has_ball_at_frame("B1", 10))
+        self.assertFalse(self.sketch._player_has_ball_at_frame("R1", 14))
+        self.assertTrue(self.sketch._player_has_ball_at_frame("R1", 15))
         self.assertFalse(self.sketch._player_has_ball_at_frame("B1", 20))
-        self.assertTrue(self.sketch._player_has_ball_at_frame("R1", 20))
+        self.assertTrue(self.sketch._player_has_ball_at_frame("R1", 21))
 
     def test_inferred_ball_starts_with_the_player_being_stolen_from(self):
         self.assertEqual(
@@ -520,13 +524,30 @@ class BallStealTimelineTests(unittest.TestCase):
             self.sketch._ball_move_assignments(),
             {1: "Ball2", 2: "Ball2"},
         )
-        self.assertTrue(self.sketch._player_has_ball_at_frame("B1", 15))
+        self.assertTrue(self.sketch._player_has_ball_at_frame("B1", 14))
         self.assertFalse(
             self.sketch._player_has_ball_at_frame("R1", 15, ball_id="Ball1")
         )
         self.assertTrue(
-            self.sketch._player_has_ball_at_frame("R1", 20, ball_id="Ball2")
+            self.sketch._player_has_ball_at_frame("B1", 15, ball_id="Ball1")
         )
+        self.assertTrue(
+            self.sketch._player_has_ball_at_frame("R1", 15, ball_id="Ball2")
+        )
+
+    def test_follow_up_movement_cannot_use_stolen_ball_before_transfer_frame(self):
+        self.sketch.moves.append({
+            "order": 3,
+            "type": "DRIBBLE",
+            "player": "R1",
+            "start_frame": 14,
+            "end_frame": 18,
+            "points": [(0.8, 0.5), (0.9, 0.5)],
+        })
+
+        assignments = self.sketch._ball_move_assignments()
+        self.assertEqual(assignments, {1: "Ball1", 2: "Ball1"})
+        self.assertNotIn(3, assignments)
 
     def test_invalid_explicit_steal_ball_does_not_fall_back_to_another_ball(self):
         self.sketch.moves[0].update({
@@ -688,6 +709,22 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.assertEqual(
             canvas.moves,
             [("timeline_sticky_label", 240, 0)],
+        )
+
+    def test_vertical_timeline_scroll_keeps_the_ruler_at_the_viewport_top(self):
+        canvas = FakeTimelineCanvas()
+        canvas.y_offset = 120
+        scrollbar = Mock()
+        self.sketch.timeline_canvas = canvas
+        self.sketch.timeline_vertical_scroll = scrollbar
+        self.sketch._timeline_header_scroll_y = 0
+
+        self.sketch._timeline_yscroll_changed("0.3", "0.9")
+
+        scrollbar.set.assert_called_once_with("0.3", "0.9")
+        self.assertEqual(
+            canvas.moves,
+            [("timeline_sticky_header", 0, 120)],
         )
 
     def test_timeline_rows_draw_player_helmets_and_ball_markers(self):
@@ -1196,6 +1233,7 @@ class TimelineSchedulingTests(unittest.TestCase):
         self.sketch.selected_timeline_ball = None
         self.sketch.timeline_speed_var = FakeVariable(1.0)
         self.sketch.timeline_ripple_var = FakeVariable(False)
+        self.sketch.timeline_ruler_only_seek_var = FakeVariable(True)
         self.sketch._seek_timeline_to_x = Mock()
         self.sketch._capture_undo_state = Mock(return_value={})
         self.sketch._update_flip_pass_control = Mock()
@@ -1206,6 +1244,47 @@ class TimelineSchedulingTests(unittest.TestCase):
 
         self.assertEqual(self.sketch.selected_timeline_moves, [move])
         self.sketch._seek_timeline_to_x.assert_not_called()
+
+    def test_clicking_a_movement_block_seeks_when_ruler_only_mode_is_disabled(self):
+        move = {
+            "order": 1,
+            "type": "RUN",
+            "player": "R1",
+            "start_frame": 10,
+            "end_frame": 30,
+            "points": [(0.2, 0.3), (0.4, 0.5)],
+            "speed": 1.0,
+        }
+        self.sketch.timeline_canvas = FakeTimelineCanvas()
+        self.sketch.timeline_rows = [{
+            "kind": "player",
+            "top": 30,
+            "height": 40,
+            "events": [{
+                "left": 180,
+                "right": 260,
+                "top": 35,
+                "bottom": 50,
+                "move": move,
+            }],
+        }]
+        self.sketch.moves = [move]
+        self.sketch.selected_timeline_moves = []
+        self.sketch.selected_timeline_move = None
+        self.sketch.selected_timeline_ball = None
+        self.sketch.timeline_speed_var = FakeVariable(1.0)
+        self.sketch.timeline_ripple_var = FakeVariable(False)
+        self.sketch.timeline_ruler_only_seek_var = FakeVariable(False)
+        self.sketch._seek_timeline_to_x = Mock()
+        self.sketch._capture_undo_state = Mock(return_value={})
+        self.sketch._update_flip_pass_control = Mock()
+        self.sketch._draw = Mock()
+        self.sketch._draw_timeline = Mock()
+
+        self.sketch._timeline_mouse_down(SimpleNamespace(x=200, y=40, state=0))
+
+        self.assertEqual(self.sketch.selected_timeline_moves, [move])
+        self.sketch._seek_timeline_to_x.assert_called_once_with(200, 180)
 
     def test_add_player_labels_button_creates_interval_at_playhead(self):
         self.sketch.label_intervals = []
@@ -2020,6 +2099,89 @@ class TimelineSchedulingTests(unittest.TestCase):
             "start_frame": 42,
         }])
         self.assertEqual(sketch.next_ball, 8)
+
+    def test_explicit_loose_ball_assignment_reuses_a_ball_after_a_shot(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.players = [
+            {"id": "R1", "x": 0.2, "y": 0.3},
+            {"id": "B1", "x": 0.22, "y": 0.3},
+        ]
+        ball = {
+            "id": "Ball7",
+            "player": "R1",
+            "start_frame": 1,
+        }
+        sketch.balls = [ball]
+        sketch.equipment = []
+        sketch.moves = [{
+            "order": 1,
+            "type": "SHOT",
+            "player": "R1",
+            "start_frame": 1,
+            "end_frame": 11,
+            "points": [(0.2, 0.3), (0.21, 0.3)],
+        }]
+        sketch._timed_moves = lambda: sketch.moves
+        sketch._position_at = lambda player, _frame: (
+            player["x"],
+            player["y"],
+        )
+        sketch._current_frame = lambda: 15
+        sketch._prepare_new_move_order = Mock(return_value=2)
+        sketch.order_var = FakeVariable(2)
+        sketch.status_var = Mock()
+        sketch._record_undo = Mock()
+        sketch._update_steal_ball_control = Mock()
+        sketch._draw = Mock()
+        sketch._draw_timeline = Mock()
+
+        self.assertEqual(
+            sketch._nearby_loose_balls_for_player(sketch.players[1], 3),
+            [],
+        )
+        candidates = sketch._nearby_loose_balls_for_player(sketch.players[1], 15)
+        self.assertEqual([candidate["item"]["id"] for candidate in candidates], ["Ball7"])
+
+        assigned = sketch._assign_loose_ball("B1", candidates[0]["key"], frame=15)
+
+        self.assertTrue(assigned)
+        self.assertEqual(sketch.balls, [ball])
+        self.assertEqual(len(sketch.moves), 2)
+        self.assertEqual(sketch.moves[1]["type"], BALL_PICKUP)
+        self.assertEqual(sketch.moves[1]["ball_id"], "Ball7")
+        self.assertEqual(sketch.moves[1]["player"], "B1")
+        self.assertEqual(sketch._ball_move_assignments(), {1: "Ball7", 2: "Ball7"})
+        self.assertTrue(sketch._player_has_ball_at_frame("B1", 15))
+        self.assertEqual(sketch._preview_position(sketch.players[1], 15), (0.22, 0.3))
+
+    def test_explicit_loose_ball_assignment_rejects_a_ball_out_of_range(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.players = [{"id": "R1", "x": 0.2, "y": 0.3}]
+        sketch.balls = [{
+            "id": "Ball1",
+            "player": None,
+            "start_frame": 1,
+            "position": [0.8, 0.8],
+        }]
+        sketch.equipment = []
+        sketch.moves = []
+        sketch._timed_moves = lambda: sketch.moves
+        sketch._preview_position = lambda _player, _frame: (0.2, 0.3)
+        sketch.status_var = Mock()
+        sketch._record_undo = Mock()
+
+        assigned = sketch._assign_loose_ball(
+            "R1",
+            ("assigned", "Ball1"),
+            frame=10,
+        )
+
+        self.assertFalse(assigned)
+        self.assertEqual(sketch.moves, [])
+        sketch._record_undo.assert_not_called()
+        sketch.status_var.set.assert_called_once_with(
+            "The selected ball is not loose and within 1.5 m of the player."
+        )
 
     def test_assigned_ball_appears_in_timeline_and_can_be_deleted(self):
         ball = {"id": "Ball1", "player": "R1", "start_frame": 42}

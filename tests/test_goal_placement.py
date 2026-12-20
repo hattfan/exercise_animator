@@ -25,9 +25,13 @@ class FakeVariable:
 class FakeCanvas:
     def __init__(self):
         self.rectangles = []
+        self.polygons = []
 
     def create_rectangle(self, *coordinates, **_options):
         self.rectangles.append(coordinates)
+
+    def create_polygon(self, *coordinates, **_options):
+        self.polygons.append(coordinates)
 
     def create_line(self, *_coordinates, **_options):
         pass
@@ -77,6 +81,10 @@ class GoalPlacementExportTests(unittest.TestCase):
                         side: list(position)
                         for side, position in GOAL_SKETCH_POSITIONS.items()
                     },
+                )
+                self.assertEqual(
+                    exercise["goal_rotations"],
+                    {"left": 0.0, "right": 0.0},
                 )
 
 
@@ -150,6 +158,46 @@ class GoalSketchPreviewTests(unittest.TestCase):
             for rectangle in sketch.canvas.rectangles
         ]
         self.assertEqual(centers, [(250, 350), (750, 150)])
+
+    def test_goal_rotation_is_applied_to_the_marker_and_hit_testing(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.goal_placement_var = FakeVariable("Left goal")
+        sketch.goal_positions = {"left": (0.25, 0.5), "right": (0.9, 0.5)}
+        sketch.goal_rotations = {"left": 45.0, "right": 0.0}
+        sketch.selected_goal = "left"
+        sketch.canvas = FakeCanvas()
+        sketch._zoomed_canvas_rect = lambda: (0, 0, 1000, 500)
+        sketch._canvas_scale_factor = lambda _rink_rect=None: 1.0
+        sketch._to_canvas = lambda point: (
+            point[0] * 1000,
+            500 - point[1] * 500,
+        )
+
+        sketch._draw_goal_markers((0, 0, 1000, 500))
+        x1, y1, x2, y2 = sketch._goal_marker_rect("left", (0, 0, 1000, 500))
+        rotated_edge_point = sketch._goal_canvas_point(
+            "left",
+            (x2, (y1 + y2) / 2),
+            (0, 0, 1000, 500),
+        )
+
+        self.assertTrue(sketch.canvas.polygons)
+        self.assertEqual(sketch._hit_goal(*rotated_edge_point), "left")
+
+    def test_setting_selected_goal_angle_updates_rotation_state(self):
+        sketch = FloorballSketch.__new__(FloorballSketch)
+        sketch.goal_placement_var = FakeVariable("Left goal")
+        sketch.goal_rotations = {"left": 0.0, "right": 0.0}
+        sketch.selected_goal = "left"
+        sketch.goal_rotation_var = FakeVariable("45")
+        sketch.status_var = FakeVariable("")
+        sketch._record_undo = lambda: None
+        sketch._draw = lambda: None
+
+        sketch._apply_selected_goal_rotation()
+
+        self.assertEqual(sketch.goal_rotations["left"], 45.0)
+        self.assertIn("45°", sketch.status_var.get())
 
     def test_goal_marker_dimensions_scale_with_the_rink(self):
         sketch = FloorballSketch.__new__(FloorballSketch)

@@ -72,6 +72,7 @@ TIMELINE_SCALE_VERSION = 3
 BALL_SPEED_MULTIPLIER = 2.0
 PASS_STILL_ANTICIPATION_FRAMES = 12
 BALL_TO_SPACE = "BALL_TO_SPACE"
+BALL_PICKUP = "BALL_PICKUP"
 GOALIE_SIDE_STEP = "GOALIE_SIDE_STEP"
 LOCOMOTION_MOVE_TYPES = ("RUN", "BACKRUN", "DRIBBLE", GOALIE_SIDE_STEP)
 BALL_MOVE_TYPES = ("PASS", "DRIBBLE", "SHOT", "STEAL", BALL_TO_SPACE)
@@ -517,7 +518,7 @@ def _movement_arrow_orders_completed_by_frame(movements, frame):
         if move["type"] == "ROTATE" or int(move["end_frame"]) > frame:
             continue
         order = int(move["order"])
-        if move["type"] not in ("PASS", "SHOT"):
+        if move["type"] not in ("PASS", "SHOT", BALL_TO_SPACE, BALL_PICKUP):
             player_orders.add(order)
         if move["type"] in BALL_MOVE_TYPES:
             ball_orders.add(order)
@@ -912,8 +913,24 @@ def infer_ball_assignments(moves):
         start = int(move["start_frame"])
         pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
         while pending_transfers and pending_transfers[0][0] <= start:
-            frame, order, ball_id, receiver = pending_transfers.pop(0)
+            frame, order, ball_id, receiver, _ = pending_transfers.pop(0)
             owners[ball_id] = (receiver, frame, order)
+        if move["type"] == BALL_PICKUP:
+            ball_id = move.get("ball_id")
+            state = owners.get(ball_id)
+            if (
+                not isinstance(ball_id, str)
+                or not isinstance(move.get("player"), str)
+                or not move["player"]
+                or state is None
+                or state[0] is not None
+                or state[1] > start
+            ):
+                raise ValueError(
+                    f"Loose ball {ball_id or '?'} is not available at frame {start}."
+                )
+            owners[ball_id] = (move["player"], start, int(move["order"]))
+            continue
         if move["type"] not in BALL_MOVE_TYPES:
             continue
         if move["type"] == "STEAL" and move.get("transfer_ball") is False:
@@ -953,6 +970,10 @@ def infer_ball_assignments(moves):
                     index for index, transfer in enumerate(pending_transfers)
                     if transfer[3] == owner_player
                     and (
+                        transfer[4] != "STEAL"
+                        or transfer[0] <= start
+                    )
+                    and (
                         requested_ball_id is None
                         or transfer[2] == requested_ball_id
                     )
@@ -960,7 +981,9 @@ def infer_ball_assignments(moves):
                 None,
             )
             if incoming_index is not None:
-                frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                frame, order, ball_id, receiver, _ = pending_transfers.pop(
+                    incoming_index
+                )
                 owners[ball_id] = (receiver, start, order)
                 candidates = [(start, order, ball_id)]
         if candidates:
@@ -988,20 +1011,29 @@ def infer_ball_assignments(moves):
                 int(move["order"]) * 10000 + transfer_index,
                 ball_id,
                 move.get("receiver"),
+                "PASS",
             ))
         elif move["type"] == "STEAL":
             transfer_index += 1
             pending_transfers.append((
-                int(move["end_frame"]),
+                steal_transfer_frame(move),
                 int(move["order"]) * 10000 + transfer_index,
                 ball_id,
                 move["player"],
+                "STEAL",
             ))
+            owners[ball_id] = (None, start, int(move["order"]))
         elif move["type"] == BALL_TO_SPACE:
             owners[ball_id] = (None, start, len(owners))
         elif move["type"] == "SHOT":
             owners[ball_id] = (None, start, len(owners))
     return balls
+
+
+def steal_transfer_frame(move):
+    start = int(move["start_frame"])
+    end = max(start + 1, int(move["end_frame"]))
+    return start + max(1, round((end - start) / 2))
 
 
 class FloorballSketch:
@@ -1048,7 +1080,9 @@ class FloorballSketch:
         self.timeline_canvas = None
         self.timeline_zoom = 4
         self.timeline_horizontal_scroll = None
+        self.timeline_vertical_scroll = None
         self._timeline_label_scroll_x = 0.0
+        self._timeline_header_scroll_y = 0.0
         self._timeline_audio_duration_cache = {}
         self.view_zoom = 1.0
         self.view_pan_x = 0.0
@@ -1058,6 +1092,7 @@ class FloorballSketch:
         self.timeline_drag = None
         self.timeline_marquee = None
         self.timeline_ripple_var = tk.BooleanVar(value=False)
+        self.timeline_ruler_only_seek_var = tk.BooleanVar(value=True)
         self.selected_timeline_move = None
         self.selected_timeline_moves = []
         self.selected_timeline_ball = None
@@ -1107,6 +1142,9 @@ class FloorballSketch:
         self._generated_voice_paths_by_exercise_id = {}
         self.goal_placement_var = tk.StringVar(value="None")
         self.goal_positions = deepcopy(GOAL_SKETCH_POSITIONS)
+        self.goal_rotations = {"left": 0.0, "right": 0.0}
+        self.goal_rotation_var = tk.StringVar(value="0")
+        self.selected_goal = None
         self.voice_audio_var = tk.StringVar(value="")
         self.voice_audio_swedish_var = tk.StringVar(value="")
         self.voice_audio_english_var = tk.StringVar(value="")
@@ -1742,6 +1780,18 @@ class FloorballSketch:
             indicatorcolor=[("selected", "#3478bd"), ("active", "#465365")],
         )
         style.configure(
+            "Dark.TRadiobutton",
+            background="#20242b",
+            foreground="#e7eaf0",
+            indicatorcolor="#303640",
+        )
+        style.map(
+            "Dark.TRadiobutton",
+            background=[("active", "#303640")],
+            foreground=[("disabled", "#8993a1"), ("active", "#ffffff")],
+            indicatorcolor=[("selected", "#3478bd"), ("active", "#465365")],
+        )
+        style.configure(
             "TCombobox",
             background="#303640",
             foreground="#f2f4f8",
@@ -1976,6 +2026,7 @@ class FloorballSketch:
             ("add_equipment_cone", "▲ Cone"),
             ("add_equipment_ball", "● Ball"),
             ("add_equipment_ball_pile", "●● Ball pile"),
+            ("add_equipment_small_goal", "Small goal"),
         ):
             button = ttk.Button(
                 queue_toolbar,
@@ -2002,7 +2053,33 @@ class FloorballSketch:
             width=19,
         )
         goal_placement_combo.pack(side="left", padx=3)
-        goal_placement_combo.bind("<<ComboboxSelected>>", lambda _event: self._draw())
+        goal_placement_combo.bind(
+            "<<ComboboxSelected>>",
+            self._goal_placement_changed,
+        )
+        self.goal_rotation_label = ttk.Label(
+            queue_toolbar,
+            text="Select a goal to rotate:",
+        )
+        self.goal_rotation_label.pack(side="left", padx=(8, 3))
+        self.goal_rotation_spinbox = ttk.Spinbox(
+            queue_toolbar,
+            from_=-180,
+            to=180,
+            increment=5,
+            textvariable=self.goal_rotation_var,
+            width=6,
+            state="disabled",
+        )
+        self.goal_rotation_spinbox.pack(side="left", padx=2)
+        self.goal_rotation_apply_button = ttk.Button(
+            queue_toolbar,
+            text="Set angle",
+            style="Tool.TButton",
+            command=self._apply_selected_goal_rotation,
+            state="disabled",
+        )
+        self.goal_rotation_apply_button.pack(side="left", padx=2)
         ttk.Label(queue_toolbar, text="Goalkeepers:").pack(side="left", padx=(12, 3))
         ttk.Button(
             queue_toolbar,
@@ -2123,13 +2200,17 @@ class FloorballSketch:
             pady=(5, 2),
         )
 
-        player_controls = ttk.LabelFrame(body, text="Players", padding=6)
-        player_controls.pack(side="left", fill="y", padx=(0, 8))
-        player_controls.configure(width=138)
+        self.player_layout_pane = ttk.Panedwindow(body, orient="horizontal")
+        self.player_layout_pane.pack(side="left", fill="both", expand=True)
+        player_controls = ttk.LabelFrame(self.player_layout_pane, text="Players", padding=6)
+        player_controls.configure(width=184)
         player_controls.pack_propagate(False)
+        self.player_layout_pane.add(player_controls, weight=0)
+        court_frame = ttk.Frame(self.player_layout_pane)
+        self.player_layout_pane.add(court_frame, weight=1)
         ttk.Label(player_controls, text="Player").pack(anchor="w")
         self.player_buttons_canvas = tk.Canvas(
-            player_controls, width=120, height=36, background="#20242b", highlightthickness=0
+            player_controls, width=166, height=36, background="#20242b", highlightthickness=0
         )
         self.player_buttons_canvas.pack(fill="x", pady=(2, 6))
         self.player_buttons_canvas.bind("<Button-1>", self._player_button_clicked)
@@ -2146,7 +2227,7 @@ class FloorballSketch:
         )
         self.receiver_heading.pack(anchor="w")
         self.receiver_buttons_canvas = tk.Canvas(
-            player_controls, width=120, height=36, background="#20242b", highlightthickness=0
+            player_controls, width=166, height=36, background="#20242b", highlightthickness=0
         )
         self.receiver_buttons_canvas.pack(fill="x", pady=(2, 0))
         self.receiver_buttons_canvas.bind("<Button-1>", self._receiver_button_clicked)
@@ -2243,8 +2324,8 @@ class FloorballSketch:
             self._sync_voice_audio_text_source,
         )
 
-        self.canvas = tk.Canvas(body, background="#20242b", highlightthickness=0)
-        self.canvas.pack(side="left", fill="both", expand=True)
+        self.canvas = tk.Canvas(court_frame, background="#20242b", highlightthickness=0)
+        self.canvas.pack(fill="both", expand=True)
         self.player_ball_controls = ttk.Frame(self.canvas)
         ttk.Label(self.player_ball_controls, text="Player ball:").pack(side="left", padx=(2, 4))
         ttk.Button(
@@ -2258,6 +2339,12 @@ class FloorballSketch:
             text="Assign ball now",
             style="Tool.TButton",
             command=lambda: self._assign_ball_to_selected_player(from_start=False),
+        ).pack(side="left", padx=3)
+        ttk.Button(
+            self.player_ball_controls,
+            text="Assign loose ball",
+            style="Tool.TButton",
+            command=self._open_assign_loose_ball_dialog,
         ).pack(side="left", padx=3)
         ttk.Button(
             self.player_ball_controls,
@@ -2349,6 +2436,12 @@ class FloorballSketch:
             timeline_controls,
             text="← Ripple edit",
             variable=self.timeline_ripple_var,
+            style="Dark.TCheckbutton",
+        ).pack(side="left", padx=(0, 8))
+        ttk.Checkbutton(
+            timeline_controls,
+            text="Only seek when clicking ruler",
+            variable=self.timeline_ruler_only_seek_var,
             style="Dark.TCheckbutton",
         ).pack(side="left", padx=(0, 8))
         ttk.Button(
@@ -2443,12 +2536,24 @@ class FloorballSketch:
             textvariable=self.frame_var,
             width=7,
         ).pack(side="left", padx=4)
-        ttk.Checkbutton(
+        ttk.Label(frame_scrubber, text="New moves:").pack(
+            side="left",
+            padx=(4, 2),
+        )
+        ttk.Radiobutton(
             frame_scrubber,
-            text="Start new moves at playhead",
+            text="After player's previous move",
             variable=self.start_move_at_playhead_var,
-            style="Dark.TCheckbutton",
-        ).pack(side="left", padx=(4, 8))
+            value=False,
+            style="Dark.TRadiobutton",
+        ).pack(side="left", padx=3)
+        ttk.Radiobutton(
+            frame_scrubber,
+            text="At playhead",
+            variable=self.start_move_at_playhead_var,
+            value=True,
+            style="Dark.TRadiobutton",
+        ).pack(side="left", padx=(3, 8))
         self.timeline_scale = ttk.Scale(
             frame_scrubber,
             from_=1,
@@ -2474,9 +2579,10 @@ class FloorballSketch:
         vertical_scroll = ttk.Scrollbar(
             timeline_frame, orient="vertical", command=self.timeline_canvas.yview
         )
+        self.timeline_vertical_scroll = vertical_scroll
         self.timeline_canvas.configure(
             xscrollcommand=self._timeline_xscroll_changed,
-            yscrollcommand=vertical_scroll.set,
+            yscrollcommand=self._timeline_yscroll_changed,
         )
         self.timeline_canvas.grid(row=0, column=0, sticky="nsew")
         vertical_scroll.grid(row=0, column=1, sticky="ns")
@@ -4110,7 +4216,7 @@ class FloorballSketch:
                 (
                     move for move in self.moves
                     if move["player"] == player["id"]
-                    and move["type"] != BALL_TO_SPACE
+                    and move["type"] not in (BALL_TO_SPACE, BALL_PICKUP)
                 ),
                 key=lambda move: (int(move["order"]), int(move["start_frame"])),
             )
@@ -4129,7 +4235,12 @@ class FloorballSketch:
                 "player_orders": {
                     int(move["order"]): tk.BooleanVar(value=True)
                     for move in self.moves
-                    if move["type"] not in ("PASS", "SHOT", BALL_TO_SPACE)
+                    if move["type"] not in (
+                        "PASS",
+                        "SHOT",
+                        BALL_TO_SPACE,
+                        BALL_PICKUP,
+                    )
                 },
                 "ball_orders": {
                     int(move["order"]): tk.BooleanVar(value=True)
@@ -4383,7 +4494,12 @@ class FloorballSketch:
                     ):
                         continue
                     paths = []
-                    if move_type not in ("PASS", "SHOT"):
+                    if move_type not in (
+                        "PASS",
+                        "SHOT",
+                        BALL_TO_SPACE,
+                        BALL_PICKUP,
+                    ):
                         paths.append(("player_orders", order, move["points"]))
                     if move_type in BALL_MOVE_TYPES:
                         path_points = move["points"]
@@ -5708,9 +5824,13 @@ class FloorballSketch:
     def _show_shortcut_toast(self, enabled):
         self._shortcut_toast_generation += 1
         generation = self._shortcut_toast_generation
-        state = "ON" if enabled else "OFF"
+        message = (
+            "Start new moves at playhead: ON"
+            if enabled
+            else "Start after player's previous move: ON"
+        )
         self.shortcut_toast_label.configure(
-            text=f"Start new moves at playhead: {state}"
+            text=message
         )
         self.shortcut_toast_label.place(
             relx=1.0,
@@ -5928,6 +6048,9 @@ class FloorballSketch:
             "goal_positions": deepcopy(
                 getattr(self, "goal_positions", GOAL_SKETCH_POSITIONS)
             ),
+            "goal_rotations": deepcopy(
+                getattr(self, "goal_rotations", {"left": 0.0, "right": 0.0})
+            ),
             "voice_audio": self.voice_audio_var.get(),
             "voice_audio_swedish": self.voice_audio_swedish_var.get(),
             "voice_audio_english": self.voice_audio_english_var.get(),
@@ -6028,6 +6151,9 @@ class FloorballSketch:
         self._update_firebase_upload_menu_state()
         self.goal_placement_var.set("None")
         self.goal_positions = deepcopy(GOAL_SKETCH_POSITIONS)
+        self.goal_rotations = {"left": 0.0, "right": 0.0}
+        self.selected_goal = None
+        self._update_goal_rotation_controls()
         self._pending_video_text = None
         self.voice_audio_var.set("")
         self.voice_audio_swedish_var.set("")
@@ -6162,6 +6288,10 @@ class FloorballSketch:
         self.goal_positions = deepcopy(
             state.get("goal_positions", GOAL_SKETCH_POSITIONS)
         )
+        self.goal_rotations = deepcopy(
+            state.get("goal_rotations", {"left": 0.0, "right": 0.0})
+        )
+        self._update_goal_rotation_controls()
         legacy_voice_audio = state.get("voice_audio", "")
         self.voice_audio_swedish_var.set(
             state.get("voice_audio_swedish", legacy_voice_audio)
@@ -6470,12 +6600,18 @@ class FloorballSketch:
         wheel_delta = getattr(event, "delta", 0) if delta is None else delta
         horizontal_delta = getattr(event, "deltaX", 0)
         vertical_delta = getattr(event, "deltaY", 0)
+        shift_pressed = bool(getattr(event, "state", 0) & 0x0001)
         if horizontal_delta or vertical_delta:
-            self.view_pan_x -= float(horizontal_delta) * 0.5
-            self.view_pan_y -= float(vertical_delta) * 0.5
+            if shift_pressed:
+                zoom_delta = vertical_delta or horizontal_delta
+                self._zoom_view(float(zoom_delta) * 0.01)
+                return "break"
+            else:
+                self.view_pan_x -= float(horizontal_delta) * 0.5
+                self.view_pan_y -= float(vertical_delta) * 0.5
         elif wheel_delta:
-            distance = float(wheel_delta) * 0.5
-            if getattr(event, "state", 0) & 0x0001:
+            distance = float(wheel_delta) * (0.15 if shift_pressed else 0.5)
+            if shift_pressed:
                 self.view_pan_x -= distance
             else:
                 self.view_pan_y -= distance
@@ -6518,6 +6654,80 @@ class FloorballSketch:
             else ()
         )
 
+    def _goal_rotation_degrees(self, side):
+        return float(
+            getattr(self, "goal_rotations", {}).get(side, 0.0)
+        )
+
+    def _goal_canvas_point(self, side, point, rink_rect):
+        x1, y1, x2, y2 = self._goal_marker_rect(side, rink_rect)
+        center_x = (x1 + x2) / 2
+        center_y = (y1 + y2) / 2
+        angle = -math.radians(self._goal_rotation_degrees(side))
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        dx, dy = point[0] - center_x, point[1] - center_y
+        return (
+            center_x + dx * cosine - dy * sine,
+            center_y + dx * sine + dy * cosine,
+        )
+
+    def _goal_marker_corners(self, side, rink_rect):
+        x1, y1, x2, y2 = self._goal_marker_rect(side, rink_rect)
+        return tuple(
+            self._goal_canvas_point(side, point, rink_rect)
+            for point in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        )
+
+    def _update_goal_rotation_controls(self):
+        selected = getattr(self, "selected_goal", None)
+        is_visible = selected in self._visible_goal_sides()
+        if hasattr(self, "goal_rotation_label"):
+            self.goal_rotation_label.configure(
+                text=(
+                    f"{selected.title()} goal angle:"
+                    if is_visible
+                    else "Select a goal to rotate:"
+                )
+            )
+        if hasattr(self, "goal_rotation_spinbox"):
+            self.goal_rotation_spinbox.configure(
+                state="normal" if is_visible else "disabled"
+            )
+        if hasattr(self, "goal_rotation_apply_button"):
+            self.goal_rotation_apply_button.configure(
+                state="normal" if is_visible else "disabled"
+            )
+        if is_visible:
+            self.goal_rotation_var.set(
+                f"{self._goal_rotation_degrees(selected):g}"
+            )
+
+    def _goal_placement_changed(self, _event=None):
+        self._update_goal_rotation_controls()
+        self._draw()
+
+    def _apply_selected_goal_rotation(self):
+        side = getattr(self, "selected_goal", None)
+        if side not in self._visible_goal_sides():
+            self.status_var.set("Select a visible goal before changing its angle.")
+            return
+        try:
+            degrees = float(self.goal_rotation_var.get())
+        except (tk.TclError, TypeError, ValueError):
+            self.status_var.set("Enter a valid goal angle between -180 and 180 degrees.")
+            return
+        if not math.isfinite(degrees) or not -180 <= degrees <= 180:
+            self.status_var.set("Enter a valid goal angle between -180 and 180 degrees.")
+            return
+        if math.isclose(degrees, self._goal_rotation_degrees(side)):
+            self.status_var.set(f"{side.title()} goal angle is already {degrees:g}°.")
+            return
+        self._record_undo()
+        self.goal_rotations[side] = degrees
+        self._draw()
+        self.status_var.set(f"Set the {side} goal angle to {degrees:g}°.")
+
     def _goal_marker_rect(self, side, rink_rect):
         left, top, right, bottom = rink_rect
         scale = self._canvas_scale_factor(rink_rect)
@@ -6539,20 +6749,155 @@ class FloorballSketch:
             center_y + goal_width / 2,
         )
 
+    def _small_goal_marker_rect(self, item, rink_rect):
+        left, top, right, bottom = rink_rect
+        scale = self._canvas_scale_factor(rink_rect)
+        goal_depth = 0.5 * max(
+            10 * scale,
+            (right - left) * 1.15 * GOAL_SKETCH_DEPTH_SCALE / RINK_WIDTH_M,
+        )
+        goal_width = 0.5 * max(
+            28 * scale,
+            (bottom - top) * 1.6 / RINK_HEIGHT_M,
+        )
+        center_x, center_y = self._to_canvas((item["x"], item["y"]))
+        return (
+            center_x - goal_depth / 2,
+            center_y - goal_width / 2,
+            center_x + goal_depth / 2,
+            center_y + goal_width / 2,
+        )
+
+    def _small_goal_canvas_point(self, item, point, rink_rect):
+        x1, y1, x2, y2 = self._small_goal_marker_rect(item, rink_rect)
+        center_x = (x1 + x2) / 2
+        center_y = (y1 + y2) / 2
+        angle = -math.radians(float(item.get("facing_degrees", 0.0)))
+        cosine = math.cos(angle)
+        sine = math.sin(angle)
+        dx, dy = point[0] - center_x, point[1] - center_y
+        return (
+            center_x + dx * cosine - dy * sine,
+            center_y + dx * sine + dy * cosine,
+        )
+
+    def _small_goal_facing_handle_points(self, item, rink_rect):
+        x1, y1, x2, y2 = self._small_goal_marker_rect(item, rink_rect)
+        center_x, center_y = self._to_canvas((item["x"], item["y"]))
+        scale = self._canvas_scale_factor(rink_rect)
+        start_offset = max(x2 - x1, y2 - y1) / 2 + 5 * scale
+        end_offset = start_offset + 18 * scale
+        angle = math.radians(float(item.get("facing_degrees", 0.0)))
+        return (
+            (
+                center_x + start_offset * math.cos(angle),
+                center_y - start_offset * math.sin(angle),
+            ),
+            (
+                center_x + end_offset * math.cos(angle),
+                center_y - end_offset * math.sin(angle),
+            ),
+        )
+
+    def _clamp_small_goal_position(self, item, point):
+        rink_rect = self._zoomed_canvas_rect()
+        left, top, right, bottom = rink_rect
+        center_x, center_y = self._to_canvas((item["x"], item["y"]))
+        x1, y1, x2, y2 = self._small_goal_marker_rect(item, rink_rect)
+        corners = tuple(
+            self._small_goal_canvas_point(item, corner, rink_rect)
+            for corner in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        )
+        half_width = max(abs(x - center_x) for x, _ in corners) / (right - left)
+        half_height = max(abs(y - center_y) for _, y in corners) / (bottom - top)
+        return (
+            max(half_width, min(1 - half_width, point[0])),
+            max(half_height, min(1 - half_height, point[1])),
+        )
+
+    def _draw_small_goal_marker(self, item, rink_rect, selected=False):
+        x1, y1, x2, y2 = self._small_goal_marker_rect(item, rink_rect)
+        corners = tuple(
+            self._small_goal_canvas_point(item, point, rink_rect)
+            for point in ((x1, y1), (x2, y1), (x2, y2), (x1, y2))
+        )
+        scale = self._canvas_scale_factor(rink_rect)
+        line_width = max(1, round(scale))
+        outline = "#e5aa28" if selected else "#d9dce0"
+        self.canvas.create_polygon(
+            *(coordinate for point in corners for coordinate in point),
+            fill="#263544",
+            outline=outline,
+            width=line_width,
+        )
+        for fraction in (1 / 3, 2 / 3):
+            for point_pair in (
+                ((x1 + (x2 - x1) * fraction, y1),
+                 (x1 + (x2 - x1) * fraction, y2)),
+                ((x1, y1 + (y2 - y1) * fraction),
+                 (x2, y1 + (y2 - y1) * fraction)),
+            ):
+                start = self._small_goal_canvas_point(
+                    item, point_pair[0], rink_rect
+                )
+                end = self._small_goal_canvas_point(
+                    item, point_pair[1], rink_rect
+                )
+                self.canvas.create_line(
+                    *start,
+                    *end,
+                    fill="#a8bacb",
+                    width=max(1, round(scale * 0.7)),
+                )
+        opening_start = self._small_goal_canvas_point(item, (x2, y1), rink_rect)
+        opening_end = self._small_goal_canvas_point(item, (x2, y2), rink_rect)
+        self.canvas.create_line(
+            *opening_start,
+            *opening_end,
+            fill="#cf302a",
+            width=max(1, round(2 * scale)),
+        )
+        if selected:
+            handle_start, handle_end = self._small_goal_facing_handle_points(
+                item,
+                rink_rect,
+            )
+            self.canvas.create_line(
+                *handle_start,
+                *handle_end,
+                fill="#ffffff",
+                width=max(1, round(2 * scale)),
+                arrow=tk.LAST,
+                arrowshape=tuple(
+                    max(1, round(value * scale)) for value in (8, 9, 3)
+                ),
+            )
+
     def _hit_goal(self, x, y):
         rink_rect = self._zoomed_canvas_rect()
         for side in reversed(self._visible_goal_sides()):
             x1, y1, x2, y2 = self._goal_marker_rect(side, rink_rect)
-            if x1 <= x <= x2 and y1 <= y <= y2:
+            center_x, center_y = (x1 + x2) / 2, (y1 + y2) / 2
+            angle = math.radians(self._goal_rotation_degrees(side))
+            dx, dy = x - center_x, y - center_y
+            local_x = center_x + dx * math.cos(angle) - dy * math.sin(angle)
+            local_y = center_y + dx * math.sin(angle) + dy * math.cos(angle)
+            if x1 <= local_x <= x2 and y1 <= local_y <= y2:
                 return side
         return None
 
     def _clamp_goal_position(self, side, point):
         rink_rect = self._zoomed_canvas_rect()
         left, top, right, bottom = rink_rect
-        x1, y1, x2, y2 = self._goal_marker_rect(side, rink_rect)
-        half_width = (x2 - x1) / (right - left) / 2
-        half_height = (y2 - y1) / (bottom - top) / 2
+        center_x, center_y = self._to_canvas(
+            getattr(self, "goal_positions", GOAL_SKETCH_POSITIONS)[side]
+        )
+        offsets = [
+            (x - center_x, y - center_y)
+            for x, y in self._goal_marker_corners(side, rink_rect)
+        ]
+        half_width = max(abs(x) for x, _ in offsets) / (right - left)
+        half_height = max(abs(y) for _, y in offsets) / (bottom - top)
         return (
             max(half_width, min(1 - half_width, point[0])),
             max(half_height, min(1 - half_height, point[1])),
@@ -6564,38 +6909,83 @@ class FloorballSketch:
             x1, y1, x2, y2 = self._goal_marker_rect(side, rink_rect)
             goal_depth = x2 - x1
             goal_width = y2 - y1
-            self.canvas.create_rectangle(
-                x1,
-                y1,
-                x2,
-                y2,
-                fill="#263544",
-                outline="#f2f4f8",
-                width=max(1, round(scale)),
+            corners = self._goal_marker_corners(side, rink_rect)
+            outline = (
+                "#fff15a"
+                if getattr(self, "selected_goal", None) == side
+                else "#f2f4f8"
             )
+            if math.isclose(self._goal_rotation_degrees(side) % 360, 0.0):
+                self.canvas.create_rectangle(
+                    x1,
+                    y1,
+                    x2,
+                    y2,
+                    fill="#263544",
+                    outline=outline,
+                    width=max(1, round(scale)),
+                )
+            else:
+                self.canvas.create_polygon(
+                    *(coordinate for point in corners for coordinate in point),
+                    fill="#263544",
+                    outline=outline,
+                    width=max(1, round(scale)),
+                )
             for fraction in (1 / 3, 2 / 3):
-                net_x = x1 + goal_depth * fraction
-                net_y = y1 + goal_width * fraction
+                vertical_start = self._goal_canvas_point(
+                    side,
+                    (x1 + goal_depth * fraction, y1),
+                    rink_rect,
+                )
+                vertical_end = self._goal_canvas_point(
+                    side,
+                    (x1 + goal_depth * fraction, y2),
+                    rink_rect,
+                )
+                horizontal_start = self._goal_canvas_point(
+                    side,
+                    (x1, y1 + goal_width * fraction),
+                    rink_rect,
+                )
+                horizontal_end = self._goal_canvas_point(
+                    side,
+                    (x2, y1 + goal_width * fraction),
+                    rink_rect,
+                )
                 dash = tuple(max(1, round(2 * scale)) for _ in range(2))
                 self.canvas.create_line(
-                    net_x, y1, net_x, y2, fill="#8293a2", dash=dash,
+                    *vertical_start, *vertical_end, fill="#8293a2", dash=dash,
                     width=max(1, round(scale)),
                 )
                 self.canvas.create_line(
-                    x1, net_y, x2, net_y, fill="#8293a2", dash=dash,
+                    *horizontal_start, *horizontal_end, fill="#8293a2", dash=dash,
                     width=max(1, round(scale)),
                 )
             opening_x = x2 if side == "left" else x1
+            opening_start = self._goal_canvas_point(
+                side,
+                (opening_x, y1),
+                rink_rect,
+            )
+            opening_end = self._goal_canvas_point(
+                side,
+                (opening_x, y2),
+                rink_rect,
+            )
             self.canvas.create_line(
-                opening_x,
-                y1,
-                opening_x,
-                y2,
+                *opening_start,
+                *opening_end,
                 fill="#ff5555",
                 width=max(1, round(2 * scale)),
             )
             post_radius = max(3 * scale, goal_width * 0.06)
-            for post_y in (y1, y2):
+            for post_x, post_y in ((opening_x, y1), (opening_x, y2)):
+                post_x, post_y = self._goal_canvas_point(
+                    side,
+                    (post_x, post_y),
+                    rink_rect,
+                )
                 self.canvas.create_oval(
                     opening_x - post_radius,
                     post_y - post_radius,
@@ -6673,6 +7063,12 @@ class FloorballSketch:
                 )
             elif item["type"] == "BALL":
                 self._draw_floorball_icon(self.canvas, x, y, radius=6 * scale)
+            elif item["type"] == "SMALL_GOAL":
+                self._draw_small_goal_marker(
+                    item,
+                    (left, top, right, bottom),
+                    selected=item.get("id") == getattr(self, "selected_equipment_id", None),
+                )
             else:
                 for dx, dy in ((-7, 4), (7, 4), (0, -7)):
                     self._draw_floorball_icon(
@@ -6729,6 +7125,8 @@ class FloorballSketch:
         players_by_id = {item["id"]: item for item in self.players}
         ball_assignments = self._ball_move_assignments()
         for move in self._timed_moves():
+            if move["type"] == BALL_PICKUP:
+                continue
             player = players_by_id.get(move["player"])
             if not move.get("show_path", True) or (
                 move["type"] != BALL_TO_SPACE
@@ -7301,7 +7699,55 @@ class FloorballSketch:
         start_at_playhead = getattr(self, "start_move_at_playhead_var", None)
         if start_at_playhead is not None and start_at_playhead.get():
             return max(self._current_frame(), self._first_activity_frame())
+        if player_id is not None:
+            return self._new_player_move_start_frame(
+                order,
+                player_id,
+                move_type,
+            )
         return self._new_move_start_frame(order, player_id, move_type)
+
+    def _new_player_move_start_frame(self, order, player_id, move_type=None):
+        moves = self._timed_moves()
+        previous_move = max(
+            (
+                move for move in moves
+                if move["player"] == player_id
+                and move["order"] < order
+            ),
+            key=lambda move: (move["order"], move["start_frame"]),
+            default=None,
+        )
+        if previous_move and move_type in ("ROTATE", GOALIE_SIDE_STEP):
+            matching_type = (
+                GOALIE_SIDE_STEP if move_type == "ROTATE" else "ROTATE"
+            )
+            if previous_move["type"] == matching_type:
+                return int(previous_move["start_frame"])
+
+        start_frame = (
+            int(previous_move["end_frame"]) + 1
+            if previous_move is not None
+            else max(self._current_frame(), self._first_activity_frame())
+        )
+        incoming_pass = max(
+            (
+                move for move in moves
+                if move["order"] < order
+                and move.get("receiver") == player_id
+                and move["type"] == "PASS"
+            ),
+            key=lambda move: (move["order"], move["start_frame"]),
+            default=None,
+        )
+        if incoming_pass is not None:
+            arrival_frame = (
+                self._ball_move_travel_end_frame(incoming_pass)
+                if incoming_pass.get("direct_pass")
+                else int(incoming_pass["end_frame"]) + 1
+            )
+            start_frame = max(start_frame, arrival_frame)
+        return start_frame
 
     def _new_move_start_frame(self, order, player_id=None, move_type=None):
         moves = self._timed_moves()
@@ -7611,7 +8057,7 @@ class FloorballSketch:
                             int(locomotion["end_frame"]),
                         ),
                     )
-            if move["type"] != BALL_TO_SPACE:
+            if move["type"] not in (BALL_TO_SPACE, BALL_PICKUP):
                 player_moves.setdefault(move["player"], []).append(player_event)
             ball_id = assignments.get(move["order"])
             if ball_id in ball_moves:
@@ -7635,6 +8081,11 @@ class FloorballSketch:
                     **(
                         {"label": "Move to space"}
                         if move["type"] == BALL_TO_SPACE
+                        else {}
+                    ),
+                    **(
+                        {"label": "Picked up"}
+                        if move["type"] == BALL_PICKUP
                         else {}
                     ),
                     **({"label": "Flip-pass"} if move.get("flip_pass") else {}),
@@ -7812,6 +8263,19 @@ class FloorballSketch:
             canvas.move("timeline_sticky_label", offset - previous, 0)
             self._timeline_label_scroll_x = offset
 
+    def _timeline_yscroll_changed(self, first, last):
+        scrollbar = getattr(self, "timeline_vertical_scroll", None)
+        if scrollbar is not None:
+            scrollbar.set(first, last)
+        canvas = getattr(self, "timeline_canvas", None)
+        if canvas is None or not canvas.winfo_exists():
+            return
+        offset = canvas.canvasy(0)
+        previous = getattr(self, "_timeline_header_scroll_y", 0.0)
+        if offset != previous:
+            canvas.move("timeline_sticky_header", 0, offset - previous)
+            self._timeline_header_scroll_y = offset
+
     @staticmethod
     def _timeline_team_color(team):
         return {
@@ -7922,6 +8386,7 @@ class FloorballSketch:
         self._draw_visibility_icons()
         canvas.delete("all")
         self._timeline_label_scroll_x = 0.0
+        self._timeline_header_scroll_y = 0.0
         label_width = 180
         header_height = 30
         moves = sorted(
@@ -7936,28 +8401,55 @@ class FloorballSketch:
         )
         content_width = label_width + (last_frame + 30) * self.timeline_zoom
         content_height = header_height + sum(row["height"] for row in rows) + 8
-        canvas.configure(scrollregion=(0, 0, content_width, content_height))
         self._timeline_label_scroll_x = 0.0
 
         for frame in range(0, last_frame + 31, 24):
             x = label_width + frame * self.timeline_zoom
             canvas.create_line(x, header_height, x, content_height, fill="#3a424e")
-            canvas.create_text(x + 3, 7, anchor="nw", text=str(frame + 1), fill="#aab4c2")
+        canvas.create_rectangle(
+            label_width, 0, content_width, header_height,
+            fill="#252b34",
+            outline="",
+            tags=("timeline_sticky_header",),
+        )
+        for frame in range(0, last_frame + 31, 24):
+            x = label_width + frame * self.timeline_zoom
+            canvas.create_text(
+                x + 3,
+                7,
+                anchor="nw",
+                text=str(frame + 1),
+                fill="#aab4c2",
+                tags=("timeline_sticky_header",),
+            )
         canvas.create_rectangle(
             0, 0, label_width, header_height,
             fill="#252b34",
             outline="#566171",
-            tags=("timeline_sticky_label",),
+            tags=("timeline_sticky_label", "timeline_sticky_header"),
         )
-        canvas.create_text(12, 7, anchor="nw", text="Player / ball", fill="#aab4c2")
+        canvas.create_text(
+            12,
+            7,
+            anchor="nw",
+            text="Player / ball",
+            fill="#aab4c2",
+            tags=("timeline_sticky_label", "timeline_sticky_header"),
+        )
         canvas.create_text(
             12, 17, anchor="nw",
             text="Hatched areas = overlap",
             fill="#c58b73",
+            tags=("timeline_sticky_label", "timeline_sticky_header"),
         )
-        for item_id in canvas.find_all()[-2:]:
-            canvas.addtag_withtag("timeline_sticky_label", item_id)
-        canvas.create_line(0, header_height, content_width, header_height, fill="#566171")
+        canvas.create_line(
+            0,
+            header_height,
+            content_width,
+            header_height,
+            fill="#566171",
+            tags=("timeline_sticky_header",),
+        )
 
         if not rows:
             canvas.create_text(label_width + 12, header_height + 18, anchor="w",
@@ -8162,6 +8654,10 @@ class FloorballSketch:
                 outline="#9cf0a7",
                 dash=(3, 2),
             )
+        canvas.configure(scrollregion=(0, 0, content_width, content_height))
+        self._timeline_yscroll_changed(
+            *(canvas.yview() if hasattr(canvas, "yview") else (0.0, 1.0))
+        )
         self._timeline_xscroll_changed(
             *(
                 canvas.xview()
@@ -8170,6 +8666,7 @@ class FloorballSketch:
             )
         )
         canvas.tag_raise("timeline_sticky_label")
+        canvas.tag_raise("timeline_sticky_header")
 
     def _draw_visibility_icons(self):
         canvas = getattr(self, "player_visibility_canvas", None)
@@ -8423,6 +8920,13 @@ class FloorballSketch:
             if x >= label_width
             else None
         )
+        ruler_only_seek = getattr(self, "timeline_ruler_only_seek_var", None)
+        if (
+            event.x >= label_width
+            and ruler_only_seek is not None
+            and not ruler_only_seek.get()
+        ):
+            self._seek_timeline_to_x(x, label_width)
 
         row = next(
             (
@@ -9367,7 +9871,13 @@ class FloorballSketch:
             (
                 move for move in self._timed_moves()
                 if move["player"] == player["id"]
-                and move["type"] not in ("PASS", "SHOT", "ROTATE", BALL_TO_SPACE)
+                and move["type"] not in (
+                    "PASS",
+                    "SHOT",
+                    "ROTATE",
+                    BALL_TO_SPACE,
+                    BALL_PICKUP,
+                )
             ),
             key=lambda move: (move["start_frame"], move["order"]),
         )
@@ -9614,11 +10124,28 @@ class FloorballSketch:
             start = int(move["start_frame"])
             pending_transfers.sort(key=lambda transfer: (transfer[0], transfer[1]))
             while pending_transfers and pending_transfers[0][0] <= start:
-                frame, order, ball_id, receiver = pending_transfers.pop(0)
+                frame, order, ball_id, receiver, _ = pending_transfers.pop(0)
                 state = owners[ball_id]
                 state["player"] = receiver
                 state["acquired"] = frame
                 state["index"] = order
+            if move["type"] == BALL_PICKUP:
+                ball_id = move.get("ball_id")
+                state = owners.get(ball_id)
+                if (
+                    not isinstance(ball_id, str)
+                    or state is None
+                    or state["player"] is not None
+                    or state["acquired"] > start
+                ):
+                    continue
+                assignments[move["order"]] = ball_id
+                owners[ball_id] = {
+                    "player": move["player"],
+                    "acquired": start,
+                    "index": int(move["order"]),
+                }
+                continue
             if move["type"] not in BALL_MOVE_TYPES:
                 continue
             if move["type"] == "STEAL" and move.get("transfer_ball") is False:
@@ -9658,6 +10185,10 @@ class FloorballSketch:
                         index for index, transfer in enumerate(pending_transfers)
                         if transfer[3] == owner_player
                         and (
+                            transfer[4] != "STEAL"
+                            or transfer[0] <= start
+                        )
+                        and (
                             requested_ball_id is None
                             or transfer[2] == requested_ball_id
                         )
@@ -9665,7 +10196,9 @@ class FloorballSketch:
                     None,
                 )
                 if incoming_index is not None:
-                    frame, order, ball_id, receiver = pending_transfers.pop(incoming_index)
+                    frame, order, ball_id, receiver, _ = pending_transfers.pop(
+                        incoming_index
+                    )
                     owners[ball_id] = {
                         "player": receiver,
                         "acquired": start,
@@ -9683,15 +10216,22 @@ class FloorballSketch:
                     int(move["order"]) * 10000 + transfer_index,
                     ball_id,
                     move.get("receiver"),
+                    "PASS",
                 ))
             elif move["type"] == "STEAL":
                 transfer_index += 1
                 pending_transfers.append((
-                    int(move["end_frame"]),
+                    steal_transfer_frame(move),
                     int(move["order"]) * 10000 + transfer_index,
                     ball_id,
                     move["player"],
+                    "STEAL",
                 ))
+                owners[ball_id] = {
+                    "player": None,
+                    "acquired": start,
+                    "index": int(move["order"]),
+                }
             elif move["type"] == BALL_TO_SPACE:
                 owners[ball_id]["player"] = None
             elif move["type"] == "SHOT":
@@ -9730,7 +10270,10 @@ class FloorballSketch:
                     else duration
                 )
                 factor = min(1.0, (frame - ball_start) / travel_duration)
-                if move["type"] == "PASS":
+                if move["type"] == BALL_PICKUP:
+                    owner = move["player"]
+                    position = None
+                elif move["type"] == "PASS":
                     if frame <= ball_start + travel_duration:
                         pass_points = self._pass_preview_points(
                             move,
@@ -9760,7 +10303,8 @@ class FloorballSketch:
                     position = (position[0] + 0.012, position[1] + 0.012)
                     owner = move["player"]
                 elif move["type"] == "STEAL":
-                    if frame >= move["end_frame"]:
+                    transfer_frame = steal_transfer_frame(move)
+                    if frame >= transfer_frame:
                         owner = move["player"]
                     else:
                         thief = next(
@@ -9780,7 +10324,11 @@ class FloorballSketch:
                             if source_position is not None and thief_position is not None:
                                 factor = min(
                                     1.0,
-                                    max(0.0, (frame - ball_start) / max(1, duration)),
+                                    max(
+                                        0.0,
+                                        (frame - ball_start)
+                                        / max(1, transfer_frame - ball_start),
+                                    ),
                                 )
                                 position = (
                                     source_position[0]
@@ -9804,38 +10352,72 @@ class FloorballSketch:
                 positions.append(position)
         return positions
 
-    def _player_has_ball_at_frame(self, player_id, frame, ball_id=None):
+    def _ball_owner_at_frame(self, ball_id, frame):
         assignments = self._ball_move_assignments()
         moves = sorted(
             self._timed_moves(),
             key=lambda move: (move["start_frame"], move["order"]),
         )
         initial_pass_order = self._initial_pass_order(moves)
-        for ball in self.balls:
-            if ball_id is not None and ball["id"] != ball_id:
+        ball = next(
+            (item for item in self.balls if item["id"] == ball_id),
+            None,
+        )
+        if ball is None or frame < int(ball.get("start_frame", 1)):
+            return None
+        owner = ball["player"]
+        for move in moves:
+            ball_start = self._ball_move_start_frame(move, initial_pass_order)
+            if assignments.get(move["order"]) != ball_id or frame < ball_start:
                 continue
-            if frame < int(ball.get("start_frame", 1)):
+            if move["type"] == "PASS":
+                owner = (
+                    move.get("receiver")
+                    if frame > self._ball_move_travel_end_frame(move)
+                    else None
+                )
+            elif move["type"] == BALL_PICKUP:
+                owner = move["player"]
+            elif move["type"] in ("SHOT", BALL_TO_SPACE):
+                owner = None
+            elif move["type"] == "DRIBBLE" and frame <= move["end_frame"]:
+                owner = move["player"]
+            elif move["type"] == "STEAL":
+                owner = (
+                    move["player"]
+                    if frame >= steal_transfer_frame(move)
+                    else None
+                )
+        return owner
+
+    def _player_has_ball_at_frame(self, player_id, frame, ball_id=None):
+        return any(
+            ball["id"] == ball_id or ball_id is None
+            for ball in self.balls
+            if self._ball_owner_at_frame(ball["id"], frame) == player_id
+        )
+
+    def _ball_in_transit_at_frame(self, ball_id, frame):
+        assignments = self._ball_move_assignments()
+        for move in self._timed_moves():
+            if assignments.get(move["order"]) != ball_id:
                 continue
-            owner = ball["player"]
-            for move in moves:
-                ball_start = self._ball_move_start_frame(move, initial_pass_order)
-                if assignments.get(move["order"]) != ball["id"] or frame < ball_start:
-                    continue
-                if move["type"] == "PASS":
-                    owner = (
-                        move.get("receiver")
-                        if frame > self._ball_move_travel_end_frame(move)
-                        else None
+            start = self._ball_move_start_frame(move)
+            if move["type"] == "PASS":
+                end = self._ball_move_travel_end_frame(move)
+            elif move["type"] == "STEAL":
+                end = steal_transfer_frame(move)
+            elif move["type"] in ("SHOT", BALL_TO_SPACE):
+                end = int(move["end_frame"])
+                if move["type"] == "SHOT":
+                    duration = max(1, int(move["end_frame"]) - int(move["start_frame"]))
+                    end = start + max(
+                        1,
+                        round(duration / BALL_SPEED_MULTIPLIER),
                     )
-                elif move["type"] == "SHOT":
-                    owner = None
-                elif move["type"] == "DRIBBLE" and frame <= move["end_frame"]:
-                    owner = move["player"]
-                elif move["type"] == "STEAL" and frame >= move["end_frame"]:
-                    owner = move["player"]
-                elif move["type"] == BALL_TO_SPACE:
-                    owner = None
-            if owner == player_id:
+            else:
+                continue
+            if start <= frame < end:
                 return True
         return False
 
@@ -9937,6 +10519,226 @@ class FloorballSketch:
         self.status_var.set(status)
         self._draw()
         self._draw_timeline()
+
+    def _nearby_loose_balls_for_player(self, player, frame):
+        player_position = self._preview_position(player, frame)
+        if player_position is None:
+            return []
+        candidates = []
+        for equipment in getattr(self, "equipment", []):
+            if equipment.get("type") == "BALL":
+                candidates.append({
+                    "kind": "equipment",
+                    "item": equipment,
+                    "position": (equipment["x"], equipment["y"]),
+                })
+        for ball in getattr(self, "balls", []):
+            if (
+                frame < int(ball.get("start_frame", 1))
+                or self._ball_owner_at_frame(ball["id"], frame) is not None
+                or self._ball_in_transit_at_frame(ball["id"], frame)
+            ):
+                continue
+            positions = self._ball_positions_at_frame(frame, ball_id=ball["id"])
+            if positions:
+                candidates.append({
+                    "kind": "assigned",
+                    "item": ball,
+                    "position": positions[0],
+                })
+        for candidate in candidates:
+            candidate["distance"] = math.hypot(
+                (candidate["position"][0] - player_position[0]) * RINK_WIDTH_M,
+                (candidate["position"][1] - player_position[1]) * RINK_HEIGHT_M,
+            )
+            candidate["key"] = (
+                candidate["kind"],
+                candidate["item"]["id"],
+            )
+            label = (
+                f"Sketch ball {candidate['item']['id']}"
+                if candidate["kind"] == "equipment"
+                else candidate["item"]["id"]
+            )
+            candidate["label"] = f"{label} ({candidate['distance']:.1f} m)"
+        return sorted(
+            (
+                candidate for candidate in candidates
+                if candidate["distance"] <= 1.5
+            ),
+            key=lambda candidate: (
+                candidate["distance"],
+                candidate["label"],
+            ),
+        )
+
+    def _assign_loose_ball(self, player_id, ball_key, frame=None):
+        frame = self._current_frame() if frame is None else int(frame)
+        player = next(
+            (item for item in self.players if item["id"] == player_id),
+            None,
+        )
+        if player is None:
+            self.status_var.set("Select a player before assigning a loose ball.")
+            return False
+        if self._player_has_ball_at_frame(player_id, frame):
+            self.status_var.set(f"{player_id} already has an assigned ball.")
+            return False
+        candidate = next(
+            (
+                item for item in self._nearby_loose_balls_for_player(player, frame)
+                if item["key"] == ball_key
+            ),
+            None,
+        )
+        if candidate is None:
+            self.status_var.set(
+                "The selected ball is not loose and within 1.5 m of the player."
+            )
+            return False
+
+        self._record_undo()
+        if candidate["kind"] == "equipment":
+            ball_number = int(getattr(self, "next_ball", 1))
+            existing_ids = {item["id"] for item in self.balls}
+            while f"Ball{ball_number}" in existing_ids:
+                ball_number += 1
+            pending = {
+                "ball_id": f"Ball{ball_number}",
+                "equipment_id": candidate["item"]["id"],
+                "new_ball_number": ball_number,
+                "start_position": list(candidate["position"]),
+            }
+            if not self._promote_equipment_ball(pending, record_undo=False):
+                return False
+            ball_id = pending["ball_id"]
+        else:
+            ball_id = candidate["item"]["id"]
+
+        order = self._prepare_new_move_order()
+        position = candidate["position"]
+        move = {
+            "order": order,
+            "type": BALL_PICKUP,
+            "path_style": "STRAIGHT",
+            "player": player_id,
+            "ball_id": ball_id,
+            "speed": 1.0,
+            "start_frame": frame,
+            "end_frame": frame + 1,
+            "points": [position, position],
+        }
+        self.moves.append(move)
+        self.selected_timeline_move = move
+        self.selected_timeline_moves = [move]
+        self.order_var.set(order + 1)
+        self._update_steal_ball_control()
+        self.status_var.set(
+            f"Assigned {ball_id} to {player_id} at frame {frame}."
+        )
+        self._draw()
+        self._draw_timeline()
+        return True
+
+    def _open_assign_loose_ball_dialog(self):
+        dialog = tk.Toplevel(self.root)
+        dialog.title("Assign loose ball")
+        dialog.transient(self.root)
+        dialog.resizable(True, True)
+        dialog.minsize(480, 210)
+        dialog.geometry("620x250")
+
+        content = ttk.Frame(dialog, padding=12)
+        content.pack(fill="both", expand=True)
+        content.columnconfigure(1, weight=1)
+        frame = self._current_frame()
+        ttk.Label(
+            content,
+            text=f"Choose the player and loose ball near them at frame {frame}.",
+        ).grid(row=0, column=0, columnspan=2, sticky="w", pady=(0, 10))
+        ttk.Label(content, text="Player").grid(row=1, column=0, sticky="w", padx=(0, 8))
+        player_var = tk.StringVar(
+            master=dialog,
+            value=(
+                self.selected_player
+                if any(player["id"] == self.selected_player for player in self.players)
+                else self.players[0]["id"] if self.players else ""
+            ),
+        )
+        player_combo = ttk.Combobox(
+            content,
+            textvariable=player_var,
+            values=tuple(player["id"] for player in self.players),
+            state="readonly",
+        )
+        player_combo.grid(row=1, column=1, sticky="ew", pady=(0, 8))
+        ttk.Label(content, text="Loose ball").grid(row=2, column=0, sticky="w", padx=(0, 8))
+        ball_var = tk.StringVar(master=dialog)
+        ball_combo = ttk.Combobox(
+            content,
+            textvariable=ball_var,
+            state="readonly",
+        )
+        ball_combo.grid(row=2, column=1, sticky="ew")
+        availability = ttk.Label(content, text="")
+        availability.grid(row=3, column=0, columnspan=2, sticky="w", pady=(8, 0))
+
+        candidates_by_label = {}
+        assign_button = ttk.Button(content, text="Assign ball")
+
+        def refresh_candidates(_event=None):
+            player = next(
+                (item for item in self.players if item["id"] == player_var.get()),
+                None,
+            )
+            candidates = (
+                self._nearby_loose_balls_for_player(player, frame)
+                if player is not None
+                else []
+            )
+            candidates_by_label.clear()
+            for candidate in candidates:
+                label = candidate["label"]
+                candidates_by_label[label] = candidate
+            labels = tuple(candidates_by_label)
+            ball_combo.configure(values=labels)
+            if ball_var.get() not in candidates_by_label:
+                ball_var.set(labels[0] if labels else "")
+            assign_button.configure(
+                state="normal" if labels and player is not None else "disabled"
+            )
+            availability.configure(
+                text=(
+                    f"{len(labels)} loose ball(s) within 1.5 m."
+                    if labels
+                    else "No loose balls within 1.5 m of this player."
+                )
+            )
+
+        def assign():
+            candidate = candidates_by_label.get(ball_var.get())
+            if candidate is None:
+                return
+            if self._assign_loose_ball(
+                player_var.get(),
+                candidate["key"],
+                frame=frame,
+            ):
+                dialog.destroy()
+            else:
+                refresh_candidates()
+
+        player_combo.bind("<<ComboboxSelected>>", refresh_candidates)
+        assign_button.configure(command=assign)
+        assign_button.grid(row=4, column=1, sticky="e", pady=(14, 0))
+        ttk.Button(
+            content,
+            text="Cancel",
+            command=dialog.destroy,
+        ).grid(row=4, column=0, sticky="w", pady=(14, 0))
+        refresh_candidates()
+        dialog.protocol("WM_DELETE_WINDOW", dialog.destroy)
+        dialog.grab_set()
 
     @staticmethod
     def _draw_floorball_icon(canvas, x, y, radius=6):
@@ -10417,37 +11219,6 @@ class FloorballSketch:
                 if start_at_playhead
                 else self._initial_pass_lead_in_for_candidate(start_frame, order)
             )
-        overlapped_start = start_frame
-        if not start_at_playhead:
-            overlapped_start = self._overlapped_action_start_frame(
-                passer["id"],
-                "PASS",
-                order,
-                start_frame,
-                duration_frames,
-            )
-        if overlapped_start != start_frame:
-            start_frame = overlapped_start
-            initial_pass_lead_in = (
-                0
-                if start_at_playhead
-                else self._initial_pass_lead_in_for_candidate(start_frame, order)
-            )
-            for _ in range(8):
-                end = self._pass_endpoint_at_arrival(
-                    receiver,
-                    start_frame,
-                    duration_frames,
-                    initial_pass_lead_in,
-                )
-                updated_duration = self._movement_duration_frames([start, end], "PASS")
-                if updated_duration == duration_frames:
-                    break
-                duration_frames = updated_duration
-                initial_pass_lead_in = self._initial_pass_lead_in_for_candidate(
-                    start_frame, order
-                )
-
         if math.hypot(
             (end[0] - start[0]) * RINK_WIDTH_M,
             (end[1] - start[1]) * RINK_HEIGHT_M,
@@ -10814,10 +11585,43 @@ class FloorballSketch:
         scale = self._canvas_scale_factor()
         for item in reversed(self.equipment):
             ix, iy = self._to_canvas((item["x"], item["y"]))
-            radius = (14 if item["type"] == "BALL_PILE" else 11) * scale
+            radius = (
+                14 if item["type"] in ("BALL_PILE", "SMALL_GOAL") else 11
+            ) * scale
             if (ix - x) ** 2 + (iy - y) ** 2 <= radius ** 2:
                 return item
         return None
+
+    def _hit_small_goal_facing_handle(self, x, y):
+        item = next(
+            (
+                equipment for equipment in reversed(
+                    getattr(self, "equipment", [])
+                )
+                if equipment.get("id") == getattr(self, "selected_equipment_id", None)
+                and equipment.get("type") == "SMALL_GOAL"
+            ),
+            None,
+        )
+        if item is None:
+            return None
+        start, end = self._small_goal_facing_handle_points(
+            item,
+            self._zoomed_canvas_rect(),
+        )
+        dx, dy = end[0] - start[0], end[1] - start[1]
+        length_squared = dx * dx + dy * dy
+        factor = max(
+            0.0,
+            min(1.0, ((x - start[0]) * dx + (y - start[1]) * dy) / length_squared),
+        )
+        nearest = (start[0] + factor * dx, start[1] + factor * dy)
+        tolerance = 10 * self._canvas_scale_factor()
+        return (
+            item
+            if (nearest[0] - x) ** 2 + (nearest[1] - y) ** 2 <= tolerance ** 2
+            else None
+        )
 
     def _hit_movable_ball(self, x, y):
         frame = self._current_frame()
@@ -10888,7 +11692,12 @@ class FloorballSketch:
                 move for move in self.moves
                 if move["player"] == player_id
                 and move["order"] < current_order
-                and move["type"] not in ("PASS", "SHOT")
+                and move["type"] not in (
+                    "PASS",
+                    "SHOT",
+                    BALL_TO_SPACE,
+                    BALL_PICKUP,
+                )
                 and move.get("points")
             ),
             key=lambda move: move["order"],
@@ -10959,6 +11768,11 @@ class FloorballSketch:
                 "type": equipment_type,
                 "x": x,
                 "y": y,
+                **(
+                    {"facing_degrees": 0.0}
+                    if equipment_type == "SMALL_GOAL"
+                    else {}
+                ),
             })
             self.next_equipment += 1
             self.status_var.set(f"Placed {equipment_type.lower().replace('_', ' ')}.")
@@ -11068,6 +11882,16 @@ class FloorballSketch:
             self._draw()
             return
         if self.mode == "select":
+            rotating_equipment = self._hit_small_goal_facing_handle(
+                event.x,
+                event.y,
+            )
+            if rotating_equipment is not None:
+                self._drag_undo_state = self._capture_undo_state()
+                self._rotate_equipment = rotating_equipment
+                self.status_var.set("Drag the arrow to rotate the small goal.")
+                self._draw()
+                return
             self.selected_equipment_id = None
             equipment = self._hit_equipment(event.x, event.y)
             if equipment:
@@ -11076,7 +11900,12 @@ class FloorballSketch:
                 self._drag_equipment = equipment
                 self.status_var.set(
                     f"Selected {equipment['type'].lower().replace('_', ' ')}. "
-                    "Drag to move it, or press Delete to remove it."
+                    + (
+                        "Drag to move it or use the arrow to rotate it, "
+                        "or press Delete to remove it."
+                        if equipment["type"] == "SMALL_GOAL"
+                        else "Drag to move it, or press Delete to remove it."
+                    )
                 )
                 self._draw()
                 return
@@ -11117,6 +11946,8 @@ class FloorballSketch:
                 return
             player = self._hit_player(event.x, event.y)
             if player:
+                self.selected_goal = None
+                self._update_goal_rotation_controls()
                 self.selected_player = player["id"]
                 self._update_player_ball_controls()
                 self._drag_undo_state = self._capture_undo_state()
@@ -11127,6 +11958,8 @@ class FloorballSketch:
                 return
             queue = self._hit_queue(event.x, event.y)
             if queue:
+                self.selected_goal = None
+                self._update_goal_rotation_controls()
                 self.selected_player = None
                 self.selected_queue = queue["id"]
                 self._update_player_ball_controls()
@@ -11136,6 +11969,8 @@ class FloorballSketch:
                 return
             goal = self._hit_goal(event.x, event.y)
             if goal is not None:
+                self.selected_goal = goal
+                self._update_goal_rotation_controls()
                 self.selected_player = None
                 self.selected_queue = None
                 self._drag_undo_state = self._capture_undo_state()
@@ -11147,6 +11982,8 @@ class FloorballSketch:
                 return
             self._drag_player = None
             self._drag_queue = None
+            self.selected_goal = None
+            self._update_goal_rotation_controls()
             self.selected_player = None
             self._update_player_ball_controls()
             self._draw_player_buttons()
@@ -11330,6 +12167,18 @@ class FloorballSketch:
                 queue["facing_degrees"] = math.degrees(math.atan2(dy, dx))
                 self._draw()
             return
+        if self.mode == "select" and getattr(self, "_rotate_equipment", None):
+            item = self._rotate_equipment
+            x, y = self._to_canvas((item["x"], item["y"]))
+            dx, dy = event.x - x, y - event.y
+            if dx * dx + dy * dy >= 16:
+                item["facing_degrees"] = math.degrees(math.atan2(dy, dx))
+                item["x"], item["y"] = self._clamp_small_goal_position(
+                    item,
+                    self._to_norm(x, y),
+                )
+                self._draw()
+            return
         if self.mode == "select" and getattr(self, "_drag_queue", None):
             self._drag_queue["x"], self._drag_queue["y"] = self._to_norm(event.x, event.y)
             self._draw()
@@ -11436,6 +12285,8 @@ class FloorballSketch:
                 or undo_state.get("equipment", []) != self.equipment
                 or undo_state.get("goal_positions", GOAL_SKETCH_POSITIONS)
                 != self.goal_positions
+                or undo_state.get("goal_rotations", {"left": 0.0, "right": 0.0})
+                != self.goal_rotations
             ):
                 self._record_undo(undo_state)
             self._drag_undo_state = None
@@ -11443,6 +12294,7 @@ class FloorballSketch:
             self._rotate_player = None
             self._drag_queue = None
             self._rotate_queue = None
+            self._rotate_equipment = None
             self._drag_equipment = None
             self._drag_goal = None
             return
@@ -11532,18 +12384,6 @@ class FloorballSketch:
                 self.current_stroke = []
                 self._draw()
                 return
-            if not start_at_playhead:
-                start_frame = self._overlapped_action_start_frame(
-                    self.selected_player,
-                    move_type,
-                    order,
-                    start_frame,
-                    duration_frames,
-                )
-            if move_type == "SHOT" and not start_at_playhead:
-                self._align_incoming_pass_to_frame(
-                    self.selected_player, order, start_frame
-                )
             if transfer_steal_ball and not self._player_has_ball_at_frame(
                 target_player_id,
                 start_frame,
@@ -12127,8 +12967,15 @@ class FloorballSketch:
         self.status_var.set(f"Removed {player_id}.")
 
     def _export(self):
-        if not self.players and not self.queues:
-            messagebox.showwarning(APP_TITLE, "Place at least one player or queue before exporting.")
+        if (
+            not self.players
+            and not self.queues
+            and not getattr(self, "equipment", [])
+        ):
+            messagebox.showwarning(
+                APP_TITLE,
+                "Place at least one player, queue, or piece of equipment before exporting.",
+            )
             return
         path = filedialog.asksaveasfilename(
             title="Export exercise sketch",
@@ -12149,8 +12996,15 @@ class FloorballSketch:
     def _save_exercise(self):
         if getattr(self, "_firestore_exercise_saving", False):
             return
-        if not self.players and not self.queues:
-            messagebox.showwarning(APP_TITLE, "Place at least one player or queue before saving.")
+        if (
+            not self.players
+            and not self.queues
+            and not getattr(self, "equipment", [])
+        ):
+            messagebox.showwarning(
+                APP_TITLE,
+                "Place at least one player, queue, or piece of equipment before saving.",
+            )
             return
         exercise_name = simpledialog.askstring(
             APP_TITLE,
@@ -12540,6 +13394,9 @@ class FloorballSketch:
                     GOAL_SKETCH_POSITIONS,
                 ).items()
             },
+            "goal_rotations": deepcopy(
+                getattr(self, "goal_rotations", {"left": 0.0, "right": 0.0})
+            ),
             "players": self.players,
             "queues": self.queues,
             "equipment": self.equipment,
@@ -12651,6 +13508,18 @@ class FloorballSketch:
             goal_placement = exercise.get("goal_placement", "none")
             if not isinstance(goal_placement, str) or goal_placement not in GOAL_PLACEMENT_VALUES:
                 raise ValueError("The exercise contains an invalid goal placement.")
+            goal_rotations = exercise.get(
+                "goal_rotations",
+                {"left": 0.0, "right": 0.0},
+            )
+            if not isinstance(goal_rotations, dict) or any(
+                side not in ("left", "right")
+                or isinstance(degrees, bool)
+                or not isinstance(degrees, (int, float))
+                or not math.isfinite(degrees)
+                for side, degrees in goal_rotations.items()
+            ):
+                raise ValueError("The exercise contains invalid goal rotations.")
             players = exercise["players"]
             queues = exercise.get("queues", [])
             equipment = exercise.get("equipment", [])
@@ -12805,7 +13674,7 @@ class FloorballSketch:
             if any(
                 not isinstance(item, dict)
                 or any(field not in item for field in ("id", "type", "x", "y"))
-                or item["type"] not in ("CONE", "BALL", "BALL_PILE")
+                or item["type"] not in ("CONE", "BALL", "BALL_PILE", "SMALL_GOAL")
                 for item in equipment
             ):
                 raise ValueError("The exercise contains invalid equipment.")
@@ -12842,8 +13711,20 @@ class FloorballSketch:
                 for ball in balls
             ):
                 raise ValueError("The exercise contains an invalid ball record.")
-            if len({ball["id"] for ball in balls}) != len(balls):
+            ball_ids = {ball["id"] for ball in balls}
+            if len(ball_ids) != len(balls):
                 raise ValueError("The exercise contains duplicate ball IDs.")
+            if any(
+                move.get("type") == BALL_PICKUP
+                and (
+                    not isinstance(move.get("ball_id"), str)
+                    or move["ball_id"] not in ball_ids
+                    or not isinstance(move.get("player"), str)
+                    or move["player"] not in player_ids
+                )
+                for move in moves
+            ):
+                raise ValueError("A loose-ball assignment refers to an invalid player or ball.")
             if not label_intro_delay_applied:
                 delay_frames = max(
                     0,
@@ -12933,6 +13814,12 @@ class FloorballSketch:
                             max(0.0, min(1.0, x)),
                             max(0.0, min(1.0, y)),
                         )
+        self.goal_rotations = {
+            side: float(goal_rotations.get(side, 0.0))
+            for side in ("left", "right")
+        }
+        self.selected_goal = None
+        self._update_goal_rotation_controls()
         legacy_voice_audio = exercise.get("voice_audio", "")
         self.voice_audio_swedish_var.set(
             _portable_audio_path(

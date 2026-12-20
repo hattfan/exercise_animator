@@ -75,6 +75,20 @@ class ViewPanTests(unittest.TestCase):
         self.assertEqual(sketch.view_zoom_var.value, "100%")
         sketch._draw.assert_called_once_with()
 
+    def test_shift_touchpad_scroll_zooms_without_panning(self):
+        sketch = self.make_sketch()
+        sketch.view_zoom = 1.0
+        sketch.view_zoom_var = FakeVariable()
+
+        result = sketch._pan_mousewheel(
+            SimpleNamespace(delta=0, deltaX=0, deltaY=8, state=0x0001)
+        )
+
+        self.assertEqual(sketch.view_zoom, 1.08)
+        self.assertEqual((sketch.view_pan_x, sketch.view_pan_y), (0.0, 0.0))
+        self.assertEqual(result, "break")
+        sketch._draw.assert_called_once_with()
+
 
 if __name__ == "__main__":
     unittest.main()
